@@ -1815,12 +1815,57 @@ public final class OPDUpdaterEngine {
         }
     }
 
-    private static func kitDestination(_ path: String) -> URL {
-        let expanded = path.replacingOccurrences(of: "~/", with: "/Users/macos/", options: .anchored)
-        if let esp = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] {
-            return URL(fileURLWithPath: esp).appendingPathComponent("installed").appendingPathComponent(expanded)
+    // The system daemon can commit before login. The tablet's primary account
+    // keeps UID 501 even when its short name and home directory change.
+    private static func primaryKitHome() throws -> URL {
+        let env = ProcessInfo.processInfo.environment
+        let users = URL(fileURLWithPath: "/", isDirectory: true).appendingPathComponent("Users", isDirectory: true)
+        if env["OPD_OTA_MOCK_ESP_DIR"] != nil {
+            let name = env["OPD_OTA_MOCK_HOME_NAME"] ?? "macos"
+            guard !["", ".", ".."].contains(name), !name.contains("/") else {
+                throw OPDUpdaterSysError.stateInvalid("Invalid mock home name")
+            }
+            return users.appendingPathComponent(name, isDirectory: true)
         }
-        return URL(fileURLWithPath: expanded)
+
+        let uid: uid_t = 501
+        var entry = passwd()
+        var result: UnsafeMutablePointer<passwd>?
+        var buffer = [CChar](repeating: 0, count: max(16_384, sysconf(_SC_GETPW_R_SIZE_MAX)))
+        let path = buffer.withUnsafeMutableBufferPointer { bytes -> String? in
+            guard getpwuid_r(uid, &entry, bytes.baseAddress, bytes.count, &result) == 0,
+                  result != nil, entry.pw_uid == uid, let dir = entry.pw_dir else { return nil }
+            return String(validatingCString: dir)
+        }
+        var attrs = stat()
+        guard let path, path.hasPrefix("/"),
+              URL(fileURLWithPath: path, isDirectory: true).deletingLastPathComponent().path == users.path,
+              lstat(path, &attrs) == 0, attrs.st_mode & S_IFMT == S_IFDIR, attrs.st_uid == uid else {
+            throw OPDUpdaterSysError.stateInvalid("Cannot locate the primary account's local home")
+        }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private static func kitDestination(_ path: String) -> URL {
+        if let esp = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] {
+            return URL(fileURLWithPath: esp).appendingPathComponent("installed").appendingPathComponent(path)
+        }
+        return URL(fileURLWithPath: path)
+    }
+
+    // launchd needs an absolute path inside the installed home, not the staging directory.
+    private static func prepareCameraJob(at url: URL, bundlePath: String) throws {
+        var format = PropertyListSerialization.PropertyListFormat.xml
+        let value = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), format: &format)
+        guard var job = value as? [String: Any], job["Label"] as? String == "org.unixnu.opd-camera",
+              job["Program"] == nil, let args = job["ProgramArguments"] as? [String], args.count == 1 else {
+            throw OPDUpdaterSysError.invalidPackage("Invalid camera launch agent")
+        }
+        let executable = bundlePath + "/Contents/MacOS/OPDCamera"
+        guard args[0] != executable else { return }
+        job["ProgramArguments"] = [executable]
+        let data = try PropertyListSerialization.data(fromPropertyList: job, format: format, options: 0)
+        try data.write(to: url, options: .atomic)
     }
 
     /// Only loading a job again makes launchd read its plist. It refuses until the old process has ended.
@@ -1847,6 +1892,14 @@ public final class OPDUpdaterEngine {
         var toReload: [String] = []
         var daemonBinaryUpdated = false
         var files: [(source: URL, target: URL)] = []
+        var primaryHome: URL?
+        func installPath(_ path: String) throws -> String {
+            guard path.hasPrefix("~/") else { return path }
+            let home = try primaryHome ?? primaryKitHome()
+            primaryHome = home
+            return home.appendingPathComponent(String(path.dropFirst(2)), isDirectory: false).path
+        }
+
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
             let sha = try OPDOtaCrypto.sha256Hex(fileURL: archive)
@@ -1854,7 +1907,8 @@ public final class OPDUpdaterEngine {
                 throw OPDUpdaterSysError.hashMismatch(app.assetName, expected: app.sha256, actual: sha)
             }
             let members = kitFiles(app)
-            let targetURL = kitDestination(members[0].target)
+            let primaryPath = try installPath(members[0].target)
+            let targetURL = kitDestination(primaryPath)
             // Optional kits only update existing installations. In particular, never enable
             // the login plugin or install a camera agent on a machine without one.
             if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) && !fm.fileExists(atPath: targetURL.path) {
@@ -1878,13 +1932,16 @@ public final class OPDUpdaterEngine {
             var staged = Set<String>()
             for member in members {
                 var source = stage.appendingPathComponent(member.name)
-                let target = kitDestination(member.target)
+                let target = kitDestination(try installPath(member.target))
                 guard fm.fileExists(atPath: source.path),
                       try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                     throw OPDUpdaterSysError.invalidPackage("Missing or linked kit member: \(member.name)")
                 }
                 if let identifier = member.codeID {
                     try verifyBundleSignature(at: source, expectedTeamID: team, identifier: identifier)
+                }
+                if app.id == "OPDCamera" && member.name == "org.unixnu.opd-camera.user.plist" {
+                    try prepareCameraJob(at: source, bundlePath: primaryPath)
                 }
                 if let mode = member.mode {
                     try fm.setAttributes([.posixPermissions: NSNumber(value: mode)], ofItemAtPath: source.path)

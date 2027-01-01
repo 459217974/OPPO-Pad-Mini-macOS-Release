@@ -43,6 +43,19 @@ import build_ota_manifest as bom  # noqa: E402
 POWER_LOSS_RC = 86  # OPDPowerLossTest in OPDUpdaterSystem.swift
 
 
+CAMERA_JOB = "org.unixnu.opd-camera.plist"
+CAMERA_BINARY = "Library/OPDCamera/OPDCamera.systemextension/Contents/MacOS/OPDCamera"
+
+
+def camera_job(version: str) -> bytes:
+    return plistlib.dumps({
+        "Label": "org.unixnu.opd-camera",
+        "ProgramArguments": [str(Path("/") / "Users/macos" / CAMERA_BINARY)],
+        "MachServices": {"org.unixnu.opd-camera": True},
+        "TestVersion": version,
+    })
+
+
 def make_kits(folder: Path, version: str) -> list[tuple[str, str, str, Path]]:
     """All companion kits with every member that the release needs, unsigned and marked with `version`."""
     specs = []
@@ -53,7 +66,10 @@ def make_kits(folder: Path, version: str) -> list[tuple[str, str, str, Path]]:
             if path.suffix in (".app", ".bundle", ".systemextension"):
                 path = path / "Contents/version.txt"
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(version, encoding="utf-8")
+            if path.name == "org.unixnu.opd-camera.user.plist":
+                path.write_bytes(camera_job(version))
+            else:
+                path.write_text(version, encoding="utf-8")
         raw = subprocess.check_output(["tar", "-C", str(root), "-cf", "-", *sorted(p.name for p in root.iterdir())])
         (folder / archive).write_bytes(subprocess.check_output(["zstd", "-c"], input=raw))
         specs.append((cid, bundle_id, target, folder / archive))
@@ -972,7 +988,10 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         for name, text in files.items():
             path = root / "esp" / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text, encoding="utf-8")
+            if path.name == CAMERA_JOB:
+                path.write_bytes(camera_job(text))
+            else:
+                path.write_text(text, encoding="utf-8")
         return {
             "OPD_OTA_SUPPORT_DIR": str(root / "state"),
             "OPD_OTA_MOCK_ESP_DIR": str(root / "esp"),
@@ -1004,12 +1023,77 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
 
     def _kit_versions(self, root: Path, names: tuple[str, ...] | None = None) -> set[str]:
         base = root / "esp/installed"
-        return {(base / n).read_text(encoding="utf-8") for n in names or self.KIT_FILES if (base / n).exists()}
+
+        def version(path: Path) -> str:
+            if path.name == CAMERA_JOB:
+                return plistlib.loads(path.read_bytes())["TestVersion"]
+            return path.read_text(encoding="utf-8")
+
+        return {version(base / n) for n in names or self.KIT_FILES if (base / n).exists()}
 
     def _assert_untouched(self, root: Path) -> None:
         for name, text in (("EFI/UniXNU/IDENTITY.BIN", "identity"), ("EFI/UniXNU/Payloads/scratch-data.img", "user data"),
                            (f"installed/{self.UNLOCK}/vault.json", "secret")):
             self.assertEqual((root / "esp" / name).read_text(encoding="utf-8"), text)
+
+    def test_companions_follow_the_primary_home(self) -> None:
+        work = self.td / "renamed"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        installed = work / "esp/installed"
+        default = installed / "Users/macos"
+        home = default.with_name("other & local")
+        default.rename(home)
+        shutil.copytree(home, default)
+        env["OPD_OTA_MOCK_HOME_NAME"] = home.name
+        install = ["update-companions", "--from", str(release), "--json"]
+        rc, res = self._run_updater(install, env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(set(res["data"]), set(bom.COMPANION_KITS))
+        self.assertEqual((home / "bin/opd-hw-check").read_text(), "new")
+        self.assertEqual((home / "Library/OPDCamera/OPDCamera.systemextension/Contents/version.txt").read_text(), "new")
+        agents = home / "Library/LaunchAgents"
+        self.assertEqual((agents / "org.unixnu.opd-pen-bridge.plist").read_text(), "new")
+        job = plistlib.loads((agents / CAMERA_JOB).read_bytes())
+        expected = plistlib.loads(camera_job("new"))
+        expected["ProgramArguments"] = [str(Path("/") / home.relative_to(installed) / CAMERA_BINARY)]
+        self.assertEqual(job, expected)
+        self.assertEqual(self._kit_versions(work, tuple(n for n in self.KIT_FILES if n.startswith("Users/"))), {"old"})
+        self._assert_untouched(work)
+
+    def test_home_kit_selection_and_rollback(self) -> None:
+        work = self.td / "kit-selection"
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        env = self._old_tablet(work, pub_hex)
+        installed = work / "esp/installed"
+        default = installed / "Users/macos"
+        home = default.with_name("primary")
+        default.rename(home)
+        env["OPD_OTA_MOCK_HOME_NAME"] = home.name
+        install = ["update-companions", "--from", str(release), "--json"]
+        agents = home / "Library/LaunchAgents"
+        saved = agents.rename(home / "saved")
+        rc, _ = self._run_updater(install, env)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self._kit_versions(work), {"old"})
+        self.assertEqual((home / "bin/opd-hw-check").read_text(), "old")
+        self.assertFalse(default.exists())
+
+        saved.rename(agents)
+        (home / "bin/opd-hw-check").unlink()
+        camera = home / "Library/OPDCamera/OPDCamera.systemextension"
+        camera.rename(home / "disabled")
+        rc, res = self._run_updater(install, env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(set(res["data"]), set(bom.COMPANION_KITS) - {"OPDCamera", "opd-hw-check"})
+        self.assertFalse(camera.exists())
+        self.assertFalse((home / "bin/opd-hw-check").exists())
+        self.assertEqual((agents / CAMERA_JOB).read_bytes(), camera_job("old"))
+        self.assertEqual((agents / "org.unixnu.opd-pen-bridge.plist").read_text(), "new")
+        self.assertFalse(default.exists())
+        self._assert_untouched(work)
 
     def test_power_loss_at_every_step_of_an_update(self) -> None:
         work = self.td / "power-loss"
