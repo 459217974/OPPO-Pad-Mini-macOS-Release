@@ -19,6 +19,7 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     var frames: [String: CGRect] = [:]
     var fields: [String: CGRect] = [:]
     var focus: String?
+    var singleLine: String?
     var caret: CGRect?
     var isCurrent = true
     var supersededOnRead = false
@@ -27,12 +28,14 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     var writes = 0
     /// Reads and writes that still time out.
     var busyReads = 0
+    var busyWindowReads = 0
     var busyWrites = 0
     /// What a write that timed out still changes.
     var lateWrite: (CGRect, CGRect) -> CGRect = { old, _ in old }
     /// Frames that an animated window passes through, one per pause.
     var steps: [CGRect] = []
     var animates = false
+    var onPause: ((FakeWindows) -> Void)?
 
     func ref(_ name: String) -> OPDWindowRef { OPDWindowRef(object: name as CFString) }
     private func name(_ ref: OPDWindowRef) -> String { ref.object as! CFString as String }
@@ -49,7 +52,10 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
     }
 
     func focusedField() -> OPDFocusedField? {
-        focus.map { OPDFocusedField(window: ref($0), frame: fieldFrame($0), canResizeWindow: canResize, caret: caret) }
+        focus.map {
+            OPDFocusedField(window: ref($0), frame: fieldFrame($0), canResizeWindow: canResize,
+                            caret: caret, singleLine: singleLine.map(ref))
+        }
     }
 
     func read(_ window: OPDWindowRef) -> OPDWindowReading {
@@ -58,10 +64,18 @@ private final class FakeWindows: OPDWindowSystem, @unchecked Sendable {
             busyReads -= 1
             return .busy
         }
+        if name(window) == "field", let key = focus { return .frame(fieldFrame(key)) }
+        if busyWindowReads > 0 {
+            busyWindowReads -= 1
+            return .busy
+        }
         return frames[name(window)].map { .frame($0) } ?? .gone
     }
 
     func pause() {
+        let action = onPause
+        onPause = nil
+        action?(self)
         if !steps.isEmpty { frames[focus!] = steps.removeFirst() }
     }
 
@@ -110,7 +124,125 @@ private extension OPDWindowAvoidance {
 
 @main
 struct WindowAvoidanceTest {
+    static func testLineMovement() {
+        enum Scenario: CaseIterable {
+            case reveal, restore, dragged, resized, differentScreen, hidden, changedKeyboard
+            case newField, newWindow, missing, stale, busyField, clear, protected, enlarged, clipped
+            case busyThenDrag, busyThenSwitch, busyThenRecover, missedWrite, lateWrite
+            case animation, interrupted, dragDuringLift, dragDuringMove, slideDuringLift, slideDuringMove
+        }
+        let area = OPDScreenArea(id: 8, frame: CGRect(x: 0, y: 0, width: 1260, height: 840),
+                                 visible: CGRect(x: 0, y: 40, width: 1260, height: 760))
+        let rect = CGRect(x: 162, y: 190, width: 294, height: 286)
+        for top: CGFloat in [287, 292] {
+            let kb = CGRect(x: 140, y: 6, width: 980, height: top - 6)
+            for y: CGFloat in [271, 231] {
+                for scenario in Scenario.allCases {
+                    let w = FakeWindows()
+                    w.add("a", rect, field: CGRect(x: 17, y: 91, width: 260, height: 50))
+                    w.focus = "a"
+                    let a = OPDWindowAvoidance(system: w)
+                    check(a.pass([], kb, on: area).visibleLine == nil, "no watch on an unknown field")
+                    w.singleLine = "field"
+                    let initial = a.pass([], kb, on: area)
+                    guard let line = initial.visibleLine else { check(false, "visible line missing"); continue }
+                    let job = OPDWindowRequest()
+                    job.track(line)
+                    check(!job.edge(isDown: true, working: false) && job.edge(isDown: false, working: false), "lift only")
+                    check(initial.moved.isEmpty && w.writes == 0, "initially clear")
+                    var frame = rect
+                    var keyboard: CGRect? = kb
+                    var display = area
+                    w.fields["a"]!.origin.y = rect.maxY - 50 - y
+                    func switchWindow() {
+                        w.focus = "b"
+                        w.add("b", rect, field: w.fields["a"]!)
+                    }
+                    switch scenario {
+                    case .dragged: frame.origin.y -= 14
+                    case .resized: frame.size.width -= 20
+                    case .differentScreen: display = landscape
+                    case .hidden: keyboard = nil
+                    case .changedKeyboard: keyboard = kb.offsetBy(dx: 0, dy: 4)
+                    case .newField: w.singleLine = "changed"
+                    case .newWindow: switchWindow()
+                    case .missing: w.focus = nil
+                    case .stale: w.supersededOnRead = true
+                    case .busyField: w.busyReads = 1
+                    case .clear: w.fields["a"]!.origin.y = 105
+                    case .protected: w.singleLine = nil
+                    case .enlarged: w.fields["a"]!.size.height += 6
+                    case .clipped: w.fields["a"]!.origin.x = -1
+                    case .busyThenDrag, .busyThenSwitch, .busyThenRecover: w.busyWindowReads = 1
+                    case .missedWrite: w.busyWrites = 1
+                    case .lateWrite:
+                        w.busyWrites = 1
+                        w.lateWrite = { _, target in target }
+                    case .animation, .interrupted, .dragDuringLift, .dragDuringMove, .slideDuringLift, .slideDuringMove:
+                        w.animates = true
+                        w.onPause = { app in
+                            if [.interrupted, .dragDuringLift, .slideDuringLift].contains(scenario) {
+                                app.isCurrent = false
+                            }
+                            if scenario == .animation || scenario == .interrupted { return }
+                            app.steps.removeAll()
+                            let vertical = scenario == .slideDuringLift || scenario == .slideDuringMove
+                            app.frames["a"] = rect.offsetBy(dx: vertical ? 0 : 29, dy: top + 8 - y + 9)
+                        }
+                    case .reveal, .restore: break
+                    }
+                    w.frames["a"] = frame
+                    var next = a.update([], keyboard: keyboard, screen: display, screens: [display], rechecking: line)
+                    if [.busyThenDrag, .busyThenSwitch, .busyThenRecover].contains(scenario) {
+                        check(w.writes == 0 && next.isUnfinished, "defer when window is busy")
+                        guard let saved = next.visibleLine else { check(false, "retry lost the field"); continue }
+                        if scenario == .busyThenDrag {
+                            frame.origin.x += 13
+                            w.frames["a"] = frame
+                        }
+                        if scenario == .busyThenSwitch { switchWindow() }
+                        next = a.update([], keyboard: kb, screen: area, screens: [area], rechecking: saved)
+                    }
+                    switch scenario {
+                    case .reveal, .restore, .busyThenRecover:
+                        check(w.writes == 1 && w.fieldFrame("a").minY == top + 8, "expose field once")
+                        check(next.visibleLine == nil && next.moved.count == 1, "no repeat")
+                        if scenario == .restore {
+                            let done = a.pass(next.moved, nil, on: area)
+                            check(w.frames["a"] == rect && done.moved.isEmpty, "original after hiding")
+                        }
+                    case .animation, .interrupted, .dragDuringLift, .dragDuringMove, .slideDuringLift, .slideDuringMove:
+                        let userMoved = scenario != .animation && scenario != .interrupted
+                        let stop = w.frames["a"]
+                        check(stop != rect && w.writes == 1, "animation and user movement")
+                        w.animates = false
+                        w.isCurrent = true
+                        let done = a.pass(next.moved, nil, on: area)
+                        check(done.moved.isEmpty, "finish after animation")
+                        check(w.frames["a"] == (userMoved ? stop : rect), "respect drag: \(scenario)")
+                        check(w.writes == (userMoved ? 1 : 2), "restore only our move: \(scenario)")
+                    case .lateWrite, .missedWrite:
+                        check(!next.isUnfinished && next.moved.count == 1 && w.writes == 1, "no second write")
+                        let done = a.pass(next.moved, nil, on: area)
+                        check(w.frames["a"] == rect && done.moved.isEmpty, "resolve unconfirmed move")
+                        check(w.writes == (scenario == .lateWrite ? 2 : 1), "restore only if moved")
+                    default:
+                        check(w.writes == 0 && w.frames["a"] == frame, "hands off: \(scenario)")
+                        if scenario == .missing { check(next.visibleLine == nil, "stop watching a missing field") }
+                        if scenario == .clear || scenario == .busyField {
+                            check(next.visibleLine != nil && !next.isUnfinished, "wait for a lift")
+                        }
+                    }
+                }
+            }
+        }
+        if failures == 0 {
+            print("PASS: field movement, retries and window ownership (\(Scenario.allCases.count * 4) cases)")
+        }
+    }
+
     static func main() {
+        testLineMovement()
         testPlan()
         testLineBounds()
         testCaret()
