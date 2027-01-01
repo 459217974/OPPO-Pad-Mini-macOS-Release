@@ -88,15 +88,29 @@ final class OPDOutputListener: @unchecked Sendable {
         self.change = change
     }
 
+    // Only the listener queue updates the registration. A successful add needs a fresh snapshot
+    // for every active page, including those already open when registration failed.
+    private func updateRegistration() -> Bool {
+        let wanted = !callbacks.isEmpty
+        guard wanted != installed, change(wanted, Self.changed) == noErr else { return false }
+        installed = wanted
+        return wanted
+    }
+
     func observe(_ id: UUID, _ callback: Callback?) {
         queue.async { [self] in
             callbacks[id] = callback
-            let wanted = !callbacks.isEmpty
-            if wanted != installed, change(wanted, Self.changed) == noErr {
-                installed = wanted
+            if updateRegistration() {
+                notify()
+            } else if let callback {
+                DispatchQueue.main.async(execute: callback)
             }
-            // Read after registration to include changes made while it was pending.
-            if let callback { DispatchQueue.main.async(execute: callback) }
+        }
+    }
+
+    func retryRegistration() {
+        queue.async { [self] in
+            if !installed, updateRegistration() { notify() }
         }
     }
 
@@ -142,12 +156,17 @@ final class OPDOutputStore: ObservableObject {
         let active = session
         listener.observe(observerID) { [weak self] in
             guard let self, self.session == active else { return }
-            self.refresh()
+            self.readSnapshot()
         }
     }
 
-    // Cached panes refresh on selection and window focus. Allow at most one pending refresh.
     func refresh() {
+        if observing { listener.retryRegistration() }
+        readSnapshot()
+    }
+
+    // Allow at most one pending snapshot during output changes.
+    private func readSnapshot() {
         guard !reading else { again = true; return }
         reading = true
         serial &+= 1
@@ -160,7 +179,7 @@ final class OPDOutputStore: ObservableObject {
                 self.reading = false
                 if self.again {
                     self.again = false
-                    self.refresh()
+                    self.readSnapshot()
                 } else if self.session == active, self.kind == .checking {
                     self.kind = value
                 }

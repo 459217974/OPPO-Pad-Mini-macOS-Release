@@ -239,6 +239,10 @@ struct OPDHUDContent {
 
 @available(macOS 26.0, *)
 struct OPDGlassHUDView: View {
+    // The icon, spacing and margins take 100 points before either line of text.
+    static let capsuleWidth: CGFloat = OPDL10n.isChinese ? 304 : 408
+    static let inset: CGFloat = 8
+
     let content: OPDHUDContent
 
     var body: some View {
@@ -266,9 +270,9 @@ struct OPDGlassHUDView: View {
         }
         .padding(.leading, 12)
         .padding(.trailing, 20)
-        .frame(width: 304, height: 64)
+        .frame(width: Self.capsuleWidth, height: 64)
         .glassEffect(.clear.tint(kCCGlassTint), in: .capsule)
-        .padding(8)
+        .padding(Self.inset)
         .environment(\.colorScheme, .dark)
     }
 }
@@ -281,7 +285,7 @@ final class OPDGlassHUDController {
     private var hideTimer: Timer?
 
     init() {
-        let rect = NSRect(x: 0, y: 0, width: 320, height: 80)
+        let rect = NSRect(x: 0, y: 0, width: OPDGlassHUDView.capsuleWidth + 2 * OPDGlassHUDView.inset, height: 80)
         panel = NSPanel(
             contentRect: rect,
             styleMask: [.borderless, .nonactivatingPanel],

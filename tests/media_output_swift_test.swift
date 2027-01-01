@@ -61,14 +61,23 @@ private final class OutputFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var route: OPDOutputKind = .builtIn
     private var changes: [Bool] = []
+    private var rejectNextAdd: Bool
+
+    init(rejectNextAdd: Bool = false) { self.rejectNextAdd = rejectNextAdd }
 
     var history: [Bool] { lock.withLock { changes } }
     func select(_ next: OPDOutputKind) { lock.withLock { route = next } }
     func read() -> OPDOutputKind { lock.withLock { route } }
 
     func register(_ add: Bool) -> OSStatus {
-        lock.withLock { changes.append(add) }
-        return noErr
+        lock.withLock {
+            changes.append(add)
+            if add && rejectNextAdd {
+                rejectNextAdd = false
+                return OSStatus(-1)
+            }
+            return noErr
+        }
     }
 }
 
@@ -105,5 +114,27 @@ extension MediaOutputTest {
         await waitFor { first.kind == .builtIn }
         first.setMonitoring(false)
         await waitFor { fixture.history == [true, false, true, false] }
+
+        // Both an explicit refresh and a second page can restore a failed listener.
+        for openAnotherPage in [false, true] {
+            let transient = OutputFixture(rejectNextAdd: true)
+            let recoverable = OPDOutputListener { add, _ in transient.register(add) }
+            func makePage() -> OPDOutputStore {
+                OPDOutputStore(listener: recoverable, snapshot: { transient.read() })
+            }
+            let page = makePage(), peer = makePage()
+            page.setMonitoring(true)
+            await waitFor { page.kind == .builtIn }
+            precondition(transient.history == [true])
+            transient.select(.usb)
+            if openAnotherPage { peer.setMonitoring(true) } else { page.refresh() }
+            await waitFor { page.kind == .usb && transient.history == [true, true] }
+            transient.select(.bluetooth)
+            recoverable.notify()
+            await waitFor { page.kind == .bluetooth && (!openAnotherPage || peer.kind == .bluetooth) }
+            peer.setMonitoring(false)
+            page.setMonitoring(false)
+            await waitFor { transient.history == [true, true, false] }
+        }
     }
 }
