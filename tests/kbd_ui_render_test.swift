@@ -1068,6 +1068,35 @@ func runManyFingersSuite() {
         fieldAction(action, next: shift)
     }
 
+    // The finger can leave a shortcut before a pending field action finishes.
+    for action in [OPDMultiTouchKeyView.FieldAction.clear, .pasteAndGo] {
+        keyView.sendFieldAction(action) { true }
+        down("cmd_l", 1); down("a", 2); up(1); up(2)
+        down("n", 3); up(3)
+        let first = action == .clear ? a : OPDHidKey.v
+        let last = action == .clear ? OPDHidKey.backspace : OPDHidKey.enter
+        drainRunLoop { bridge.isIdle && bridge.releaseTimes.count == 4 }
+        expectIdle("quick Command after \(action)", ["\(cmd):\(first)", "0:\(last)", "\(cmd):\(a)", "0:\(n)"])
+        keyView.resetAllInputState(sendClear: true)
+    }
+
+    // A later modifier must not turn an earlier letter into a shortcut.
+    keyView.sendActionTap(mods: 0, usage: n, holdSec: 0.02)
+    down("a", 1); up(1)
+    down("cmd_l", 2); down("c", 3); up(3)
+    drainRunLoop { bridge.releaseTimes.count == 3 }
+    check(bridge.mods == cmd && bridge.down.isEmpty, "Command stays down until its own lift")
+    up(2)
+    expectIdle("letter before Command", ["0:\(n)", "0:\(a)", "\(cmd):\(c)"])
+
+    // A physical Shift still lifts independently of a letter that was waiting.
+    keyView.sendActionTap(mods: 0, usage: n, holdSec: 0.02)
+    down("lshift", 1); down("a", 2); up(1)
+    drainRunLoop { bridge.down == [a] }
+    check(bridge.mods == 0 && bridge.down == [a], "queued Shift leaves the letter down")
+    up(2)
+    expectIdle("quick Shift", ["0:\(n)", "\(shift):\(a)"])
+
     // A reset in the middle of queued output.
     keyView.sendComboTap(mods: cmd, usage: c)
     keyView.sendComboTap(mods: cmd, usage: n)

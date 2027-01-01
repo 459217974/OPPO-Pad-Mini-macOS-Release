@@ -425,8 +425,10 @@ final class OPDMultiTouchKeyView: NSView {
     private var activeCalloutKeyID: String?
     private var calloutHideWork: DispatchWorkItem?
 
-    // Presses, releases and pulses leave in the order they were made.
+    // A modifier belongs to the keys pressed between its down and up events,
+    // even when an earlier key or toolbar action delays their reports.
     private enum KeyOutput {
+        case heldModifiers(UInt8)
         case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool)
         case release(touch: Int)
         case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double, isCurrent: (() -> Bool)?)
@@ -1027,7 +1029,7 @@ final class OPDMultiTouchKeyView: NSView {
         case .modifier(let bit, _, _):
             contact.heldModBit = bit
             contacts[id] = contact
-            syncHeldHidState()
+            queueHeldModifiers()
             if bit == OPDHidMod.shift || bit == OPDHidMod.cmd {
                 invalidateKeyplaneCache()
                 needsDisplay = true
@@ -1344,7 +1346,7 @@ final class OPDMultiTouchKeyView: NSView {
         if cancelled {
             stateMachine.handleTouchCancel(touchID: c.numericID)
             if c.heldModBit != 0 {
-                syncHeldHidState()
+                queueHeldModifiers()
                 invalidateKeyplaneCache()
                 needFullRedraw = true
             }
@@ -1362,7 +1364,7 @@ final class OPDMultiTouchKeyView: NSView {
                 } else if !c.usedModifierAsChord {
                     modifierTracker.toggleTap(bit: bit, timestamp: now)
                 }
-                syncHeldHidState()
+                queueHeldModifiers()
                 if bit == OPDHidMod.shift || bit == OPDHidMod.cmd {
                     invalidateKeyplaneCache()
                     needFullRedraw = true
@@ -1543,9 +1545,9 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func syncHeldHidState() {
-        hidComposer.setHeldMods(contacts.values.reduce(0) { $0 | $1.heldModBit })
-        send(hidComposer.effectiveReport())
+    private func queueHeldModifiers() {
+        keyOutputs.append(.heldModifiers(contacts.values.reduce(0) { $0 | $1.heldModBit }))
+        runKeyOutputs()
     }
 
     private func send(_ rep: OPDHidReport) {
@@ -1595,6 +1597,11 @@ final class OPDMultiTouchKeyView: NSView {
         guard !keyOutputWaiting else { return }
         while let next = keyOutputs.first {
             switch next {
+            case .heldModifiers(let mods):
+                keyOutputs.removeFirst()
+                hidComposer.setHeldMods(mods)
+                send(hidComposer.effectiveReport())
+
             case .press(let touch, let usage, let mods, let takesShiftFinger):
                 keyOutputs.removeFirst()
                 keysDown[touch] = CACurrentMediaTime()
