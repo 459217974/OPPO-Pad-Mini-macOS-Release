@@ -1170,6 +1170,32 @@ func runManyFingersSuite() {
     }
     keyView.backspaceSwipeEnabled = savedSwipe
 
+    // A held Backspace repeats until released, even if its finger stays still across a focus change.
+    for enabled in [false, true] {
+        keyView.backspaceSwipeEnabled = enabled
+        down("bs", 61)
+        wait(0.02)
+        keyView.releaseStaleBackspace()
+        check(bridge.down == [OPDHidKey.backspace], "a focus refresh must preserve Backspace")
+        mock.fieldRevision += 1
+        keyView.releaseStaleBackspace()
+        check(bridge.isIdle, "stop repeating Backspace before another touch")
+        down("n", 62)
+        up(61)
+        check(bridge.down == [n], "the old lift must leave the new finger alone")
+        up(62)
+        expectIdle("stationary Backspace, swipe \(enabled)", ["0:\(OPDHidKey.backspace)", "0:\(n)"])
+    }
+    keyView.backspaceSwipeEnabled = savedSwipe
+
+    down("n", 63); down("bs", 64)
+    wait(0.02)
+    mock.fieldRevision += 1
+    keyView.releaseStaleBackspace()
+    check(bridge.down == [n], "only the stale Backspace may lift")
+    up(64); up(63)
+    expectIdle("Backspace and another held key", ["0:\(n)", "0:\(OPDHidKey.backspace)"])
+
     // A shortcut belongs to the field where it was entered, even while Paste and Go is pending.
     for gesture in ["held", "one-shot", "slide"] {
         for switchFirst in [false, true] {

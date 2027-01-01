@@ -2060,6 +2060,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.resetAllInputState(sendClear: true)
     }
 
+    func releaseStaleBackspace() {
+        guard isRunning else { return }
+        keyView.releaseStaleBackspace()
+    }
+
     func noteTouchScreenEdge(isDown: Bool) {
         guard isRunning else { return }
         keyView.noteTouchScreenEdge(isDown: isDown)

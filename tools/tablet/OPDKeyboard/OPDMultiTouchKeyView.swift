@@ -536,6 +536,14 @@ final class OPDMultiTouchKeyView: NSView {
         return true
     }
 
+    /// A stationary finger gets no move event to stop macOS repeating Backspace in another field.
+    func releaseStaleBackspace() {
+        for (id, contact) in contacts {
+            guard case .backspace = contact.spec.role, !contact.didBulkSwipeDelete else { continue }
+            _ = cancelIfFieldChanged(id)
+        }
+    }
+
     private func commitWaitingTouches(at now: CFTimeInterval = CACurrentMediaTime()) {
         for id in contacts.keys { _ = cancelIfFieldChanged(id) }
         if cursorTrackpadActive {
@@ -1043,8 +1051,7 @@ final class OPDMultiTouchKeyView: NSView {
         )
 
         let engineRect = engineKeyRects.first(where: { $0.id == cell.spec.id })
-        if let engineRect, stateMachine.waitsForLift(engineRect) ||
-            (engineRect.isBackspace && backspaceSwipeEnabled) {
+        if let engineRect, stateMachine.waitsForLift(engineRect) || engineRect.isBackspace {
             contact.fieldIsCurrent = delegate?.currentFieldCheck()
         }
 

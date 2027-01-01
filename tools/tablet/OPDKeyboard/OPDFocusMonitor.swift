@@ -109,7 +109,10 @@ final class OPDFocusMonitor {
     // and place of the new input.
     private var currentFocusedHash: UInt = 0 {
         didSet {
-            if oldValue != currentFocusedHash { fieldActionRevision &+= 1 }
+            if oldValue != currentFocusedHash {
+                fieldActionRevision &+= 1
+                keyboard?.releaseStaleBackspace()
+            }
         }
     }
     private(set) var fieldActionRevision: UInt64 = 0
@@ -700,6 +703,7 @@ final class OPDFocusMonitor {
         guard isStarted else { return }
         let myPID = ProcessInfo.processInfo.processIdentifier
         if pid == 0 || pid == myPID { return }
+        keyboard?.releaseStaleBackspace()
 
         guard let kbd = keyboard, kbd.autoPopupEnabled else {
             detachObserver()
