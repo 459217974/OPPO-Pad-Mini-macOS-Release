@@ -78,6 +78,14 @@ static void testLandscapeOnlyTarget() {
     CHECK(autoRotationTargetDeg(0, 270, true) == 270 && autoRotationTargetDeg(2, 90, true) == 90, "held upright: kept");
     CHECK(autoRotationTargetDeg(-1, 180, true) == 90 && autoRotationTargetDeg(-1, 270, true) == 270, "lying flat");
     CHECK(autoRotationTargetDeg(-1, 180, false) == 180, "lying flat, all directions: nothing to follow");
+    const RotationTarget automatic{0, false};
+    CHECK(autoRotationTargetDeg(0, automatic.displayForSettings(270, true), true) == 270,
+          "enabling landscape only during an automatic portrait turn keeps the displayed landscape side");
+    const RotationTarget manual{270, true};
+    CHECK(autoRotationTargetDeg(0, manual.displayForSettings(90, true), true) == 270,
+          "a pending manual turn selects the new landscape side");
+    CHECK(autoRotationTargetDeg(0, manual.displayForSettings(90, false), true) == 90,
+          "a completed turn uses the actual display");
 }
 
 static void testLandscapeOnlyPlan() {

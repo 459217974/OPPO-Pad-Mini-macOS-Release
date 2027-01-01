@@ -313,7 +313,7 @@ static NSString *const kRotStateFilePath    = @"/tmp/opd2515_display_rot.txt";
     BOOL     _rotationAnimation;
     BOOL     _autoRotateLandscapeOnly;
     BOOL     _rotationInFlight;
-    int32_t  _rotationTargetDeg; // where the rotation in flight ends
+    opd_panel::RotationTarget _rotationTarget;
     BOOL     _hidConnected;
     BOOL     _hasExternalHardwareKeyboard;
     NSString *_controlStateJson; // state file contents, nil when a control has written to it
@@ -581,7 +581,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
     }
 
     _rotationInFlight = YES;
-    _rotationTargetDeg = norm;
+    _rotationTarget = {norm, fromUser != NO};
     const auto beforeDisplays = collectOnlineDisplays();
     const CGDirectDisplayID builtinBefore = builtinDisplayIn(beforeDisplays);
     double savedScale = currentEffectiveScale(builtinBefore);
@@ -656,7 +656,7 @@ static void onExtKbdRemoved(void *ctx, IOReturn res, void *sender, IOHIDDeviceRe
 - (void)applyAutoRotation {
     [self cancelAutomaticRotation];
     if (!_cfg.autoRotateEnable || _cfg.rotationLocked) return;
-    const int32_t shownDeg = _rotationInFlight ? _rotationTargetDeg : _displayRotDeg;
+    const int32_t shownDeg = _rotationTarget.displayForSettings(_displayRotDeg, _rotationInFlight);
     const int32_t targetDeg = opd_panel::autoRotationTargetDeg(_imuOrient, shownDeg, _autoRotateLandscapeOnly);
     if (targetDeg != _displayRotDeg) [self setDisplayRotationDeg:targetDeg fromUser:NO];
 }

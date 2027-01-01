@@ -32,6 +32,17 @@ inline int32_t autoRotationTargetDeg(int32_t orient, int32_t displayDeg, bool la
     return landscapeOnly && !isLandscapeDeg(displayDeg) ? 90 : displayDeg;
 }
 
+// A settings change cancels an automatic turn before it reaches the display.
+// A manual turn still commits, so its destination counts as the visible side.
+struct RotationTarget {
+    int32_t deg;
+    bool fromUser;
+
+    int32_t displayForSettings(int32_t displayDeg, bool inFlight) const {
+        return inFlight && fromUser ? deg : displayDeg;
+    }
+};
+
 struct ImuRotationInput {
     int32_t  orient = -1;      // 0..3 = quarter turns, anything else = lying flat or unknown
     uint32_t seq = 0u;         // counts orientation changes
