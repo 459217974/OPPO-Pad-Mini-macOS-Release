@@ -230,9 +230,19 @@ public final class BenchmarkRunner: ObservableObject {
     }
 
     public static func encodeReportJSON(_ report: OPDMarkReport) throws -> Data {
+        return try encodeJSON(report)
+    }
+
+    private static func encodeJSON<T: Encodable>(_ value: T) throws -> Data {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try enc.encode(report)
+        return try enc.encode(value)
+    }
+
+    static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        let data = try encodeJSON(value)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: url)
     }
 
     public static func decodeReportJSON(_ data: Data) throws -> OPDMarkReport {

@@ -80,6 +80,16 @@ struct CLIOptions {
     }
 }
 
+private func writeComparisonJSON(_ comparison: ReportComparison, to path: String) -> Bool {
+    do {
+        try BenchmarkRunner.writeJSON(comparison, to: URL(fileURLWithPath: path))
+        return true
+    } catch {
+        fputs("ERROR writing comparison JSON \(path): \(error.localizedDescription)\n", stderr)
+        return false
+    }
+}
+
 final class OPDMarkAppDelegate: NSObject, NSApplicationDelegate {
     let options: CLIOptions
     let runner = BenchmarkRunner()
@@ -149,10 +159,7 @@ final class OPDMarkAppDelegate: NSObject, NSApplicationDelegate {
 
             if let outPath = self.options.jsonOutPath {
                 do {
-                    let url = URL(fileURLWithPath: outPath)
-                    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    let data = try BenchmarkRunner.encodeReportJSON(report)
-                    try data.write(to: url)
+                    try BenchmarkRunner.writeJSON(report, to: URL(fileURLWithPath: outPath))
                     print("JSON report written to: \(outPath)")
                 } catch {
                     fputs("ERROR writing JSON report: \(error.localizedDescription)\n", stderr)
@@ -168,10 +175,11 @@ final class OPDMarkAppDelegate: NSObject, NSApplicationDelegate {
                     print("")
                     print(ScoringEngine.formatComparisonTable(comp))
                     if let cOut = self.options.compareJsonOutPath {
-                        let enc = JSONEncoder()
-                        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-                        try enc.encode(comp).write(to: URL(fileURLWithPath: cOut))
-                        print("Comparison JSON written to: \(cOut)")
+                        if writeComparisonJSON(comp, to: cOut) {
+                            print("Comparison JSON written to: \(cOut)")
+                        } else {
+                            exitCode = 1
+                        }
                     }
                 } catch {
                     fputs("ERROR loading baseline \(basePath): \(error.localizedDescription)\n", stderr)
@@ -273,10 +281,8 @@ struct OPDMarkMain {
                 let base = try BenchmarkRunner.decodeReportJSON(Data(contentsOf: URL(fileURLWithPath: basePath)))
                 let comp = ScoringEngine.compare(current: cur, baseline: base)
                 print(ScoringEngine.formatComparisonTable(comp))
-                if let cOut = opts.compareJsonOutPath {
-                    let enc = JSONEncoder()
-                    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
-                    try enc.encode(comp).write(to: URL(fileURLWithPath: cOut))
+                if let cOut = opts.compareJsonOutPath, !writeComparisonJSON(comp, to: cOut) {
+                    exit(1)
                 }
                 exit(0)
             } catch {

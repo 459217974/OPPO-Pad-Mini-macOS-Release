@@ -50,6 +50,33 @@ private func makeMockSysInfo(model: String = "MacBookPro18,3", isOpd: Bool = fal
 
 @main
 struct OPDMarkUnitTestsMain {
+    private static func testJSONFiles(_ report: OPDMarkReport, _ comparison: ReportComparison) {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("OPDMark-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { try? fm.removeItem(at: root) }
+            let current = root.appendingPathComponent("本轮 结果/报告.json")
+            let diff = root.appendingPathComponent("对比 结果/批次 1/差异.json")
+            try BenchmarkRunner.writeJSON(report, to: current)
+            let saved = try Data(contentsOf: current)
+            let expected = try BenchmarkRunner.encodeReportJSON(report)
+            expect(saved == expected, "Report export preserves JSON formatting")
+            try BenchmarkRunner.writeJSON(comparison, to: diff)
+            let decoded = try JSONDecoder().decode(ReportComparison.self, from: Data(contentsOf: diff))
+            expect(decoded == comparison, "Create the comparison directory and preserve all fields")
+            do {
+                try BenchmarkRunner.writeJSON(comparison, to: current.appendingPathComponent("diff.json"))
+                expect(false, "A file cannot be a comparison directory")
+            } catch {
+                let unchanged = try Data(contentsOf: current)
+                expect(unchanged == saved, "A failed comparison export must keep the report intact")
+            }
+        } catch {
+            expect(false, "JSON file export failed: \(error)")
+        }
+    }
+
     @MainActor
     private static func testMainMenu() {
         let app = NSResponder()
@@ -236,6 +263,7 @@ struct OPDMarkUnitTestsMain {
         }
 
         let comp = ScoringEngine.compare(current: repCur, baseline: repBase)
+        testJSONFiles(repCur, comp)
         expect(comp.checksum_mismatches.count == 1, "Bit-exact cpu.single_core checksum mismatch should be flagged")
         expect(comp.regressions.count == 1, "PASS -> FALLBACK regression should be flagged")
         let table = ScoringEngine.formatComparisonTable(comp)
