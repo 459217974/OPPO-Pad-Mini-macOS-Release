@@ -436,7 +436,7 @@ final class OPDMultiTouchKeyView: NSView {
     // even when an earlier key or toolbar action delays their reports.
     private enum KeyOutput {
         case heldModifiers(UInt8)
-        case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool)
+        case press(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool, isCurrent: (() -> Bool)?)
         case release(touch: Int)
         case pulse(mods: UInt8, usage: UInt8, isCursorStep: Bool, holdSec: Double, isCurrent: (() -> Bool)?)
         case literal(String, isCurrent: () -> Bool)
@@ -1413,11 +1413,13 @@ final class OPDMultiTouchKeyView: NSView {
         var holder: Int?
         /// `sticky` leaves out the modifiers under a finger; a held key gets those from the composer.
         func type(usage: UInt8, sticky: UInt8, all: UInt8, takesShiftFinger: Bool = true) {
+            // A field can change while an earlier output still holds the queue.
+            let check = keyOutputWaiting ? delegate?.currentFieldCheck() : nil
             if let touch = holder {
-                pressKey(touch: touch, usage: usage, mods: sticky, takesShiftFinger: takesShiftFinger)
+                pressKey(touch: touch, usage: usage, mods: sticky, takesShiftFinger: takesShiftFinger, isCurrent: check)
                 holder = nil
             } else {
-                enqueueQuickTap(mods: all, usage: usage)
+                enqueueQuickTap(mods: all, usage: usage, isCurrent: check)
             }
         }
         for act in actions {
@@ -1580,9 +1582,11 @@ final class OPDMultiTouchKeyView: NSView {
     }
 
     /// Puts a key down until `releaseKey`. `mods` leaves out the modifiers under a finger.
-    private func pressKey(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool = true) {
+    private func pressKey(touch: Int, usage: UInt8, mods: UInt8, takesShiftFinger: Bool = true,
+                          isCurrent: (() -> Bool)? = nil) {
         keysDown[touch] = CACurrentMediaTime()
-        keyOutputs.append(.press(touch: touch, usage: usage, mods: mods, takesShiftFinger: takesShiftFinger))
+        keyOutputs.append(.press(touch: touch, usage: usage, mods: mods,
+                                 takesShiftFinger: takesShiftFinger, isCurrent: isCurrent))
         runKeyOutputs()
     }
 
@@ -1613,8 +1617,12 @@ final class OPDMultiTouchKeyView: NSView {
                 hidComposer.setHeldMods(mods)
                 send(hidComposer.effectiveReport())
 
-            case .press(let touch, let usage, let mods, let takesShiftFinger):
+            case .press(let touch, let usage, let mods, let takesShiftFinger, let isCurrent):
                 keyOutputs.removeFirst()
+                if let isCurrent, !acceptsKeys || !isCurrent() {
+                    keysDown.removeValue(forKey: touch)
+                    continue
+                }
                 keysDown[touch] = CACurrentMediaTime()
                 hidComposer.press(id: touch, usage: usage, mods: mods, takesShiftFinger: takesShiftFinger).forEach(send)
 

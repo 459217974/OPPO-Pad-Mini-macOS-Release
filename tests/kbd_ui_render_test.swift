@@ -1109,6 +1109,44 @@ func runManyFingersSuite() {
         keyView.resetAllInputState(sendClear: true)
     }
 
+    // Input still in the queue belongs to the field that received the tap.
+    for key in ["a", "bs", "ret", "space"] {
+        keyView.sendFieldAction(.pasteAndGo, isCurrent: mock.currentFieldCheck())
+        down(key, 1); up(1)
+        mock.fieldRevision += 1
+        down("n", 2); up(2)
+        drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= 2 }
+        expectIdle("queued \(key) in another field", ["\(cmd):\(OPDHidKey.v)", "0:\(n)"])
+    }
+
+    // A finger can outlast its queued press. Its lift cannot release the next contact.
+    keyView.sendActionTap(mods: 0, usage: n, holdSec: 0.02)
+    down("a", 1)
+    mock.fieldRevision += 1
+    drainRunLoop { bridge.isIdle }
+    up(1)
+    down("c", 1); up(1)
+    expectIdle("reuse a contact after its field changed", ["0:\(n)", "0:\(c)"])
+
+    // A letter decided on lift uses a pulse. A pending Shift release must still run.
+    keyView.slideToChangeKeyEnabled = true
+    keyView.sendFieldAction(.clear, isCurrent: mock.currentFieldCheck())
+    down("lshift", 1); down("a", 2); up(2); up(1)
+    mock.fieldRevision += 1
+    keyView.slideToChangeKeyEnabled = false
+    down("n", 3); up(3)
+    drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= 2 }
+    expectIdle("queued shifted tap", ["\(cmd):\(a)", "0:\(n)"])
+
+    // A change of focus never drops the release of an already delivered key.
+    down("a", 1)
+    check(bridge.down == [a], "letter did not land")
+    up(1)
+    mock.fieldRevision += 1
+    down("n", 2); up(2)
+    expectIdle("release across fields", ["0:\(a)", "0:\(n)"])
+    keyView.resetAllInputState(sendClear: true)
+
     // A later modifier must not turn an earlier letter into a shortcut.
     keyView.sendActionTap(mods: 0, usage: n, holdSec: 0.02)
     down("a", 1); up(1)
@@ -1530,6 +1568,16 @@ func runShiftSuite() {
     settle { bridge.sentReports.count >= 2 }
     check(bridge.sentReports.count == 2 && hasLoneShift() && bridge.sentReports[1].mods == 0,
           "language key must press and release Shift once: \(bridge.sentReports)")
+
+    // Switching input sources is independent of the text field.
+    bridge.sentReports.removeAll()
+    _ = bridge.takePresses()
+    keyView.sendFieldAction(.clear, isCurrent: mock.currentFieldCheck())
+    tap("ime_lang", touch: 8)
+    mock.fieldRevision += 1
+    settle { hasLoneShift() && bridge.isIdle }
+    check(bridge.isIdle && hasLoneShift() && bridge.takePresses() == ["\(OPDHidMod.cmd):\(letterA)"],
+          "field change must preserve the language toggle")
 
     // With system Pinyin paired only with ABC, commit the switch on lift.
     keyView.resetAllInputState(sendClear: false)
