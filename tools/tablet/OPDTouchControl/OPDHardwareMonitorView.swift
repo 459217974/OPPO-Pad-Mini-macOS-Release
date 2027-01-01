@@ -349,17 +349,15 @@ struct OPDHardwareMonitorView: View {
                         RuleMark(y: .value(OPDL10n.s(en: "Budget", zh: "预算"), budgetMs))
                             .foregroundStyle(.red.opacity(0.75))
                             .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
-                        ForEach(Array(history.suffix(60).enumerated()), id: \.offset) { idx, pt in
+                        BarPlot(history.map { pt in
                             let col: Color = pt.frameP99Ms > budgetMs * 1.3 ? .red : (pt.frameP99Ms > budgetMs * 1.05 ? .orange : .green)
-                            BarMark(
-                                x: .value("t", idx),
-                                y: .value("ms", pt.frameP99Ms)
-                            )
-                            .foregroundStyle(col)
-                        }
+                            return (timestamp: pt.timestamp, ms: pt.frameP99Ms, tint: col)
+                        }, x: .value("t", \.timestamp), y: .value("ms", \.ms))
+                        .foregroundStyle(\.tint)
                     }
                     .chartXAxis(.hidden)
-                    .chartYScale(domain: 0...max(budgetMs * 2.2, (history.suffix(60).map(\.frameP99Ms).max() ?? 16.0)))
+                    .chartXScale(domain: .automatic(includesZero: false))
+                    .chartYScale(domain: 0...max(budgetMs * 2.2, (history.map(\.frameP99Ms).max() ?? 16.0)))
                     .frame(height: 88)
                 } else {
                     ZStack {
@@ -398,16 +396,15 @@ struct OPDHardwareMonitorView: View {
                 cardHeader(OPDL10n.s(en: "WCN7750 Wireless & Bluetooth", zh: "WCN7750 无线 & 蓝牙"), icon: "wifi",
                            trailing: String(format: "↓%@ ↑%@", fmtRate(s.wifiRxBps / 1024), fmtRate(s.wifiTxBps / 1024)))
                 Chart {
-                    ForEach(Array(history.suffix(60).enumerated()), id: \.offset) { idx, pt in
-                        AreaMark(x: .value("t", idx), y: .value("RX", pt.wifiRxKBps))
-                            .foregroundStyle(.blue.opacity(0.25))
-                        LineMark(x: .value("t", idx), y: .value("RX", pt.wifiRxKBps))
-                            .foregroundStyle(.blue)
-                        LineMark(x: .value("t", idx), y: .value("TX", pt.wifiTxKBps))
-                            .foregroundStyle(.purple)
-                    }
+                    AreaPlot(history, x: .value("t", \.timestamp), y: .value("RX", \.wifiRxKBps))
+                        .foregroundStyle(.blue.opacity(0.25))
+                    LinePlot(history, x: .value("t", \.timestamp), y: .value("RX", \.wifiRxKBps), series: .value("Direction", "RX"))
+                        .foregroundStyle(.blue)
+                    LinePlot(history, x: .value("t", \.timestamp), y: .value("TX", \.wifiTxKBps), series: .value("Direction", "TX"))
+                        .foregroundStyle(.purple)
                 }
                 .chartXAxis(.hidden)
+                .chartXScale(domain: .automatic(includesZero: false))
                 .frame(height: 88)
 
                 HStack {
