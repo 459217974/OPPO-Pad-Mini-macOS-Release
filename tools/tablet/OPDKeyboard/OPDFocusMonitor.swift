@@ -1526,8 +1526,9 @@ final class OPDFocusMonitor {
             } else if role == "AXSearchField" || subrole == "AXSearchField" {
                 kind = .search
             } else {
-                let desc = ((copyStringAttrStatic(element, attr: kAXDescriptionAttribute) ?? "") + " " +
-                            (copyStringAttrStatic(element, attr: kAXPlaceholderValueAttribute) ?? "") + " " +
+                // Keep separate hints from forming a phrase such as "Home" and "Address".
+                let desc = ((copyStringAttrStatic(element, attr: kAXDescriptionAttribute) ?? "") + "\n" +
+                            (copyStringAttrStatic(element, attr: kAXPlaceholderValueAttribute) ?? "") + "\n" +
                             (copyStringAttrStatic(element, attr: kAXTitleAttribute) ?? "")).lowercased()
                 if let address = OPDKeyboardFocusPolicy.addressKind(lowercased: desc) {
                     kind = address

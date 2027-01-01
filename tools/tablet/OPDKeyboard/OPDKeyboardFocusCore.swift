@@ -384,7 +384,22 @@ enum OPDKeyboardFocusPolicy {
             desc.contains("邮件地址") || desc.contains("电邮地址") {
             return .email
         }
-        return desc.contains("address") || desc.contains("地址") ? .url : nil
+        // A postal field needs plain paste. The URL shortcut also sends Return.
+        guard desc.contains("address") || desc.contains("地址") else { return nil }
+        if desc.contains("地址栏") || desc.contains("address bar") || desc.contains("web address") ||
+            desc.contains("address and search") || desc.contains("search or enter address") ||
+            desc.contains("搜索或输入地址") || desc.contains("address or search") || desc.contains("web site") {
+            return .url
+        }
+        let postal = ["收货地址", "收件地址", "送货地址", "配送地址", "街道地址",
+                      "住宅地址", "居住地址", "家庭地址", "邮寄地址"]
+        if postal.contains(where: { desc.contains($0) }) { return nil }
+        let qualifiers: [Substring] = ["shipping", "delivery", "street", "residential", "home", "mailing", "postal", "billing"]
+        for line in desc.split(whereSeparator: \.isNewline) where line.contains("address") {
+            let words = line.split { !$0.isLetter && !$0.isNumber }
+            if zip(words, words.dropFirst()).contains(where: { $1 == "address" && qualifiers.contains($0) }) { return nil }
+        }
+        return .url
     }
 
     /// A selectable text view can move its selection without accepting text. Unknown

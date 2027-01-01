@@ -390,6 +390,18 @@ struct KeyboardFocusCoreTest {
         for label in ["Website address", "网址", "地址", "https://email.invalid", "URL or email"] {
             check(OPDKeyboardFocusPolicy.addressKind(lowercased: label.lowercased()) == .url, "web label: \(label)")
         }
+        for label in ["请输入收货地址", "送货地址", "街道地址", "住宅地址", "邮寄地址", "家庭地址",
+                      "Shipping address", "DELIVERY ADDRESS", "Street address (required)",
+                      "Residential address", "Mailing address", "Postal address", "Billing address", "Form\nHome address\n"] {
+            check(OPDKeyboardFocusPolicy.addressKind(lowercased: label.lowercased()) == nil, "postal label: \(label)")
+        }
+        for label in ["地址栏", "Address", "Search or enter address", "Web address", "IP address",
+                      "收货地址查询网址", "Shipping address URL", "https://example.invalid/shipping-address",
+                      "Home\nAddress and Search", "Shipping\nAddress", "Search or enter address\nHome address",
+                      "邮寄地址\n搜索或输入地址", "Wallstreet address", "Shipping addressable"] {
+            check(OPDKeyboardFocusPolicy.addressKind(lowercased: label.lowercased()) == .url, "keep URL label: \(label)")
+        }
+        check(OPDKeyboardFocusPolicy.addressKind(lowercased: "shipping address or email") == .email, "explicit email hint")
         check(OPDKeyboardFocusPolicy.addressKind(lowercased: "搜索") == nil, "leave search to its own rule")
     }
 
