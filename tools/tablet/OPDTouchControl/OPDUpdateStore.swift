@@ -153,7 +153,8 @@ final class OPDUpdateStore: ObservableObject {
     @Published var infoMessage: String? = nil
 
     var uiSnapshot: OPDUpdateUISnapshot {
-        OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: checkResult, phase: phase, service: service)
+        OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: checkResult, phase: phase,
+                                              service: service, channel: channel, localPackage: localPackagePath != nil)
     }
 
     init() {
@@ -354,22 +355,32 @@ final class OPDUpdateStore: ObservableObject {
         }
     }
 
-    func stageUpdate(ossOnly: Bool = false) {
+    func stageUpdate(ossOnly: Bool = false, repair: Bool = false) {
         guard !phase.isBusy, let res = checkResult else { return }
-        if !ossOnly && !res.canInstall { return }
-        infoMessage = nil
-        let initTotal = ossOnly ? res.manifest.companions.reduce(0) { $0 &+ $1.size } : res.diffPlan.downloadBytes
-        phase = .staging(stage: "init", message: ossOnly ? OPDL10n.s(en: "Getting ready to update the open source companion suite…", zh: "准备更新开源随行套件…") : OPDL10n.s(en: "Preparing for update tasks…", zh: "准备更新任务…"), fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
-
-        var req: [String: Any] = ["cmd": "stage-next", "channel": channel.rawValue]
-        if ossOnly {
-            req["ossOnly"] = true
-        }
-        if let lp = localPackagePath, !lp.isEmpty, !ossOnly {
-            req["localPath"] = lp
+        let initTotal: UInt64
+        let message: String
+        var req: [String: Any]
+        if repair {
+            // A distinct command makes an older daemon reject repair instead of staging an update.
+            guard let bytes = uiSnapshot.repairBytes else { return }
+            initTotal = bytes
+            message = OPDL10n.s(en: "Checking installed companion apps…", zh: "正在核对已安装的随行组件…")
+            req = ["cmd": "repair-companions", "channel": "stable", "release": res.releaseTag]
         } else {
-            req["release"] = res.releaseTag
+            guard ossOnly ? uiSnapshot.canInstallOssOnly : res.canInstall else { return }
+            initTotal = ossOnly ? uiSnapshot.ossOnlyBytes : res.diffPlan.downloadBytes
+            message = ossOnly ? OPDL10n.s(en: "Getting ready to update the open source companion suite…", zh: "准备更新开源随行套件…")
+                : OPDL10n.s(en: "Preparing for update tasks…", zh: "准备更新任务…")
+            req = ["cmd": "stage-next", "channel": channel.rawValue]
+            if ossOnly { req["ossOnly"] = true }
+            if let lp = localPackagePath, !lp.isEmpty, !ossOnly {
+                req["localPath"] = lp
+            } else {
+                req["release"] = res.releaseTag
+            }
         }
+        infoMessage = nil
+        phase = .staging(stage: "init", message: message, fraction: 0.02, bytesDone: 0, bytesTotal: initTotal)
         let targetRel = res.manifest.release
         let isOssOnlyNoKernel = ossOnly || (res.manifest.otaMode == "oss_only" && res.manifest.sourceBuild == nil && !res.manifest.components.contains(where: { $0.espRelpath.contains("kernel-next.macho") }))
 
@@ -396,7 +407,11 @@ final class OPDUpdateStore: ObservableObject {
                env.ok, let st = env.data {
                 await MainActor.run {
                     self.status = st
-                    if isOssOnlyNoKernel {
+                    if repair {
+                        self.checkResult = nil
+                        self.phase = .upToDate
+                        self.infoMessage = OPDL10n.s(en: "Companion apps repaired. Restart to use the installed files.", zh: "随行组件已修复，重新启动后生效。")
+                    } else if isOssOnlyNoKernel {
                         self.phase = .upToDate
                         self.infoMessage = OPDL10n.s(en: "Open source components (EFI / Companion Kit) have been updated with SHA-256 verification and security.", zh: "开源组件（EFI / 随行套件）已完成 SHA-256 校验与安全更新。")
                     } else {
@@ -406,11 +421,13 @@ final class OPDUpdateStore: ObservableObject {
                 }
             } else if let errEnv = try? JSONDecoder().decode(OPDCommandEnvelope<String>.self, from: data) {
                 await MainActor.run {
-                    self.phase = .error(errEnv.detail ?? errEnv.error ?? OPDL10n.s(en: "Failed to write to next slot", zh: "写入 next 槽位失败"))
+                    let fallback = repair ? OPDL10n.s(en: "Companion repair failed", zh: "修复随行组件失败")
+                        : OPDL10n.s(en: "Failed to write to next slot", zh: "写入 next 槽位失败")
+                    self.phase = .error(errEnv.detail ?? errEnv.error ?? fallback)
                 }
             } else {
                 await MainActor.run {
-                    self.phase = .error(OPDL10n.s(en: "Unexpected response during write", zh: "写入阶段返回异常"))
+                    self.phase = .error(OPDL10n.s(en: "Unexpected update service response", zh: "更新服务返回异常"))
                 }
             }
         }

@@ -562,6 +562,9 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                     return
                 if self.path.startswith("/assets/"):
                     name = self.path[len("/assets/"):]
+                    self.server.asset_requests.append(name)
+                    if self.server.on_asset:
+                        self.server.on_asset(name)
                     fp = files.get(name)
                     if fp and fp.is_file():
                         data = fp.read_bytes()
@@ -579,6 +582,8 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
                 self.end_headers()
 
         srv = socketserver.TCPServer(("127.0.0.1", 0), Handler)
+        srv.asset_requests = []
+        srv.on_asset = None
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
         port = srv.server_address[1]
@@ -1093,6 +1098,145 @@ class OtaPipelineClosedLoopTests(unittest.TestCase):
         self.assertEqual((agents / CAMERA_JOB).read_bytes(), camera_job("old"))
         self.assertEqual((agents / "org.unixnu.opd-pen-bridge.plist").read_text(), "new")
         self.assertFalse(default.exists())
+        self._assert_untouched(work)
+
+    def _repair_fixture(self, name: str):
+        work = self.td / name
+        work.mkdir()
+        release, pub_hex = self._signed_release(work)
+        manifest = json.loads((release / "manifest.json").read_bytes())
+        env = self._old_tablet(work, pub_hex)
+        env.update(self._boot("stable", "two", name="new"))
+        boot = work / "esp/EFI/UniXNU/unixnu.toml"
+        boot.write_text(boot_config_with(boot.read_text(), "macos-stable", "cpus=8 set=stable"))
+        state = work / "state/state.json"
+        state.parent.mkdir()
+        state.write_text(json.dumps({
+            "lastCommittedRelease": manifest["release"],
+            "lastCommittedGitSha": "cafe0600",
+            "installedCompanionSha256": {a["id"]: a["sha256"] for a in manifest["companions"]},
+            "managedBootArgKeys": ["cpus"],
+        }))
+        damage: dict[str, str] = {}
+        server, env["OPD_OTA_GITHUB_API"] = self._start_mock_github_server(manifest["release"], release, damage)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return work, env, state, manifest, damage, server
+
+    def test_repair_reinstalls_signed_kits_without_staging(self) -> None:
+        work, env, state, manifest, _, server = self._repair_fixture("stable-repair")
+        installed = work / "esp/installed"
+        (installed / self.KIT_FILES[0]).unlink()
+        camera = installed / "Users/macos/Library/LaunchAgents" / CAMERA_JOB
+        camera.unlink()
+        disabled = installed / "Users/macos/bin/opd-hw-check"
+        disabled.unlink()
+        config = work / "esp/EFI"
+
+        def snapshot():
+            return {p: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in config.rglob("*") if p.is_file()}
+
+        before = snapshot()
+        receipt = json.loads(state.read_bytes())
+        rc, res = self._run_updater(["check", "--json"], env)
+        self.assertEqual(rc, 0, res)
+        self.assertFalse(res["data"]["updateAvailable"])
+        self.assertFalse(camera.exists())
+        expected = {app["asset_name"] for app in manifest["companions"] if app["id"] != "opd-hw-check"}
+        self.assertEqual(set(res["data"].get("repairCompanionIDs", [])), set(bom.COMPANION_KITS) - {"opd-hw-check"})
+        server.asset_requests.clear()
+        rc, res = self._run_updater(["repair-companions", "--release", manifest["release"], "--json"], env)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"]["currentSlot"], "stable")
+        self.assertEqual(set(server.asset_requests), expected | {"manifest.json", "manifest.json.sig"})
+        self.assertEqual(before, snapshot())
+        self.assertEqual(json.loads(state.read_bytes()), receipt)
+        self.assertFalse((work / "state/pending").exists())
+        self.assertFalse(disabled.exists())
+        self.assertTrue((installed / self.KIT_FILES[0]).is_file())
+        self.assertEqual(plistlib.loads(camera.read_bytes())["TestVersion"], "new")
+        self.assertEqual(self._kit_versions(work), {"new"})
+        self._assert_untouched(work)
+
+    def test_repair_requires_matching_stable_boot_and_receipts(self) -> None:
+        work, env, state, manifest, damage, server = self._repair_fixture("refused-repair")
+        install = ["repair-companions", "--release", manifest["release"], "--json"]
+
+        def snapshot():
+            return {p: p.read_bytes() for p in (work / "esp").rglob("*") if p.is_file()}
+
+        def refused(cmd=install, extra=None):
+            before = snapshot()
+            record = state.read_bytes() if state.exists() else None
+            server.asset_requests.clear()
+            rc, res = self._run_updater(cmd, {**env, **(extra or {})})
+            self.assertNotEqual(rc, 0, res)
+            self.assertEqual(before, snapshot())
+            self.assertEqual(state.read_bytes() if state.exists() else None, record)
+            if not damage:
+                self.assertLessEqual(set(server.asset_requests), {"manifest.json", "manifest.json.sig"})
+
+        refused(install + ["--local", str(work)])
+        refused(install + ["--channel", "prerelease"])
+        refused(extra=self._boot("next", "two", "new"))
+        refused(extra=self._boot("stable", "two", "old"))
+        refused(extra=self._boot("stable", "two", "new", tripped=1))
+        guard = env["OPD_OTA_MOCK_BOOT_GUARD"]
+        for raw in (guard.replace("pending=0", "pending=1"), guard.split(" pending=")[0],
+                    guard.replace("confirmed=1", "confirmed=0"), guard.replace("sdam=1", "sdam=0")):
+            refused(extra={"OPD_OTA_MOCK_BOOT_GUARD": raw})
+        build = env["OPD_OTA_MOCK_BUILD_INFO"]
+        refused(extra={"OPD_OTA_MOCK_BUILD_INFO": build.replace("cafe0600", "dead0600")})
+        refused(extra={"OPD_OTA_MOCK_BUILD_INFO": build + " slot=next"})
+        receipt = state.read_bytes()
+        state.unlink()
+        refused()
+        for raw in (b"{", receipt.replace(b"cafe0600", b"dead0600")):
+            state.write_bytes(raw)
+            refused()
+        obj = json.loads(receipt)
+        obj["installedCompanionSha256"]["OPDTouchControl"] = "0" * 64
+        state.write_text(json.dumps(obj))
+        refused()
+        state.write_bytes(receipt)
+        for name in ("manifest.json.sig", manifest["companions"][0]["asset_name"]):
+            damage.clear()
+            damage[name] = "flip"
+            refused()
+        self._assert_untouched(work)
+
+    def test_repair_rechecks_the_receipt_and_rolls_back(self) -> None:
+        import fcntl
+
+        work, env, state, manifest, _, server = self._repair_fixture("repair-race")
+        install = ["repair-companions", "--release", manifest["release"], "--json"]
+        receipt = state.read_bytes()
+        pending = json.loads(receipt)
+        pending["pendingCommit"] = {
+            "release": "v0.7.0", "gitSha": "dead1234", "stagedAt": "now",
+            "pendingDir": str(work / "state/pending"), "companions": [],
+        }
+
+        def unchanged():
+            before = {p: p.read_bytes() for p in (work / "esp").rglob("*") if p.is_file()}
+            rc, res = self._run_updater(install, env)
+            self.assertNotEqual(rc, 0, res)
+            self.assertEqual(before, {p: p.read_bytes() for p in (work / "esp").rglob("*") if p.is_file()})
+
+        with (work / "state/mutation.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            unchanged()
+            self.assertFalse(server.asset_requests)
+        first = manifest["companions"][0]["asset_name"]
+        server.on_asset = lambda name: state.write_text(json.dumps(pending)) if name == first else None
+        unchanged()
+        self.assertIn(first, server.asset_requests)
+        self.assertEqual(json.loads(state.read_bytes()), pending)
+        server.on_asset = None
+        state.write_bytes(receipt)
+        (work / "esp/installed/usr/local/bin").rename(work / "unavailable")
+        unchanged()
+        self.assertEqual(state.read_bytes(), receipt)
         self._assert_untouched(work)
 
     def test_power_loss_at_every_step_of_an_update(self) -> None:

@@ -141,6 +141,62 @@ private func testPrimaryActionsAndBlockers() {
     expect(snapFallback.canInstallOssOnly && snapFallback.ossOnlyBytes == 4_200_000, "builder_not_ready with signed companions must enable ossOnly fallback")
 }
 
+private func testStableCompanionRepair() {
+    let build = OPDBuildInfo(release: "v1.2.3", git: "abcd1234", abi: "v1", boot: "esp", espFound: true)
+    let boot = "sdam=1 state=valid slot=stable pending=0 fails=0 tripped=0 confirmed=1"
+    let st = OPDUpdaterStatus(daemonReachable: true, buildInfo: build, bootGuard: .parse(boot),
+                              currentSlot: "stable", defaultEntry: "macos-stable")
+    let app = OPDOtaCompanion(id: "OPDTouchControl", bundleId: OPDUpdaterConstants.trustedClientBundleID,
+                              installPath: "/Applications/OPDTouchControl.app", assetName: "app.tar.gz", size: 37, sha256: "abcd")
+    let manifest = OPDOtaManifest(release: build.release, gitSha: "ABCD1234" + String(repeating: "a", count: 32), companions: [app])
+    let plan = OPDDiffPlanner.plan(manifest: manifest, installedEspHashes: [:], installedCompanionHashes: [app.id: app.sha256])
+    expect(!manifest.hasUpdate(for: build, diff: plan, installedCompanionHashes: [app.id: app.sha256]), "same abbreviated commit")
+    var result = OPDCheckResult(source: "github_releases", releaseTag: build.release, signatureVerified: true,
+                                updateAvailable: false, canInstall: true, manifest: manifest, blockers: [], diffPlan: plan)
+    func snapshot(_ status: OPDUpdaterStatus, _ phase: OPDUpdatePhase = .upToDate,
+                  _ service: OPDUpdateServiceState = .running, channel: OPDOtaChannel = .stable, local: Bool = false) -> OPDUpdateUISnapshot {
+        OPDUpdateUIStateMachine.deriveSnapshot(status: status, checkResult: result, phase: phase,
+                                               service: service, channel: channel, localPackage: local)
+    }
+    expect(snapshot(st).repairBytes == nil, "no repair command advertised")
+    result.repairCompanionIDs = [app.id]
+    expect(snapshot(st).repairBytes == 37 && plan.downloadBytes == 0, "repair downloads a receipted kit")
+    expect(snapshot(st, .checking).repairBytes == nil && snapshot(st, .idle).repairBytes == nil, "require a completed check")
+    expect(snapshot(st, channel: .prerelease).repairBytes == nil && snapshot(st, local: true).repairBytes == nil, "stable online only")
+    for service in [OPDUpdateServiceState.unknown, .busy, .notResponding] {
+        expect(snapshot(st, .upToDate, service).repairBytes == nil, "require a running service")
+    }
+    var old = st
+    old.updaterVersion = "2.1.0"
+    expect(snapshot(old).repairBytes == nil, "older service")
+    old = st
+    old.daemonReachable = false
+    expect(snapshot(old).repairBytes == nil, "local check cannot verify the service")
+    var picker = st
+    picker.defaultEntry = "picker"
+    picker.startEntry = "macos-stable"
+    picker.bootGuard = .parse("sdam=1 state=empty slot=none pending=0 fails=0 tripped=0")
+    expect(snapshot(picker).repairBytes == 37, "stable picker default after promotion")
+    picker.startEntry = "macos-next"
+    expect(snapshot(picker).repairBytes == nil, "different picker destination")
+    for raw in ["sdam=1 state=valid slot=stable pending=0 fails=0",
+                "sdam=1 state=valid slot=next pending=0 fails=0 tripped=0",
+                "sdam=1 state=valid slot=stable pending=1 fails=0 tripped=0"] {
+        var invalid = st
+        invalid.bootGuard = .parse(raw)
+        expect(snapshot(invalid).repairBytes == nil, "incomplete or non-stable evidence")
+    }
+    result.blockers = [OPDGateBlocker(code: .builderNotReady, title: "", detail: "", remediation: "")]
+    result.canInstall = false
+    let blocked = snapshot(st, .blocked)
+    expect(!blocked.canInstallOssOnly && blocked.repairBytes == 37, "repair never offers a regular write as fallback")
+    result.signatureVerified = false
+    expect(snapshot(st, .blocked).repairBytes == nil, "unsigned release")
+    result.signatureVerified = true
+    result.manifest.companions[0].teamId = "OTHER"
+    expect(snapshot(st, .blocked).repairBytes == nil, "different team")
+}
+
 private func testLocalDropFilteringAndFormatting() {
     expect(OPDUpdateUIStateMachine.isSupportedLocalPackageURL(URL(fileURLWithPath: "/tmp/opd2515-v0.3.3.opdpkg")), ".opdpkg accepted")
     expect(OPDUpdateUIStateMachine.isSupportedLocalPackageURL(URL(fileURLWithPath: "/tmp/opd2515-macos-27.3-boot.img.zst")), ".img.zst accepted")
@@ -244,11 +300,12 @@ struct UpdateUIStateSwiftTestMain {
     static func main() {
         testBannerOrderingAndCanaryPromote()
         testPrimaryActionsAndBlockers()
+        testStableCompanionRepair()
         testLocalDropFilteringAndFormatting()
         testNothingPublishedYet()
         testUpdateServiceInstall()
         testServiceReplies()
         testRebootPrompt()
-        print("PASS: update_ui_state_swift_test (7/7 suites: banner priority/canary promote, primary actions/4-gate blocker cards, local drop filter/format, nothing published yet, service install, service replies, reboot prompt 100% GREEN)")
+        print("PASS: update_ui_state_swift_test (8/8 suites, including stable companion repair)")
     }
 }

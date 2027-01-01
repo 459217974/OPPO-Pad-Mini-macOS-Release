@@ -133,6 +133,7 @@ public struct OPDUpdateUISnapshot: Equatable, Sendable {
     public var daemonNeedsUpgrade: Bool
     public var canInstallOssOnly: Bool
     public var ossOnlyBytes: UInt64
+    public var repairBytes: UInt64?
 }
 
 public enum OPDUpdateUIStateMachine {
@@ -248,7 +249,9 @@ public enum OPDUpdateUIStateMachine {
         status: OPDUpdaterStatus,
         checkResult: OPDCheckResult?,
         phase: OPDUpdatePhase,
-        service: OPDUpdateServiceState = .unknown
+        service: OPDUpdateServiceState = .unknown,
+        channel: OPDOtaChannel = .stable,
+        localPackage: Bool = false
     ) -> OPDUpdateUISnapshot {
         var banners: [OPDUpdateBanner] = []
 
@@ -333,7 +336,7 @@ public enum OPDUpdateUIStateMachine {
         let ossFallbackAllowedCodes: Set<OPDBlockerCode> = [.builderNotReady, .ramdiskBoot, .espNotFound, .efiVersionTooOld]
         var canInstallOssOnly = false
         var ossOnlyBytes: UInt64 = 0
-        if let res = checkResult,
+        if let res = checkResult, res.updateAvailable,
            !res.blockers.isEmpty,
            res.source == "github_releases",
            res.signatureVerified,
@@ -341,6 +344,17 @@ public enum OPDUpdateUIStateMachine {
            res.blockers.allSatisfy({ ossFallbackAllowedCodes.contains($0.code) }) {
             canInstallOssOnly = true
             ossOnlyBytes = res.manifest.companions.reduce(0) { $0 &+ $1.size }
+        }
+
+        var repairBytes: UInt64?
+        if channel == .stable, !localPackage, service == .running, status.daemonReachable, !daemonOutdated,
+           phase == .upToDate || phase == .blocked,
+           let result = checkResult, result.canRepairCompanions(on: status),
+           let ids = result.repairCompanionIDs, !ids.isEmpty {
+            let selected = result.manifest.companions.filter { ids.contains($0.id) }
+            if selected.map(\.id) == ids {
+                repairBytes = selected.reduce(0) { $0 &+ $1.size }
+            }
         }
 
         return OPDUpdateUISnapshot(
@@ -352,7 +366,8 @@ public enum OPDUpdateUIStateMachine {
             bootModeText: bootMode,
             daemonNeedsUpgrade: daemonOutdated,
             canInstallOssOnly: canInstallOssOnly,
-            ossOnlyBytes: ossOnlyBytes
+            ossOnlyBytes: ossOnlyBytes,
+            repairBytes: repairBytes
         )
     }
 }

@@ -231,6 +231,17 @@ struct OPDUpdateView: View {
                                 Label(OPDL10n.s(en: "Restart to Try New Version…", zh: "重启试飞新版本…"), systemImage: "restart.circle.fill")
                             }
                             .buttonStyle(.borderedProminent)
+                        } else if let bytes = snap.repairBytes {
+                            Button {
+                                updateStore.stageUpdate(repair: true)
+                            } label: {
+                                let size = OPDUpdateUIStateMachine.formatBytes(bytes)
+                                Label(OPDL10n.s(en: "Repair companion apps (\(size))", zh: "修复随行组件（\(size)）"),
+                                      systemImage: "wrench.and.screwdriver")
+                            }
+                            .buttonStyle(.bordered)
+                            .help(OPDL10n.s(en: "Reinstall the signed companion apps for this version. Restart to apply.",
+                                            zh: "重新安装当前版本的已签名随行组件，重启后生效。"))
                         } else if case .upToDate = updateStore.phase {
                             Label(OPDL10n.s(en: "You’re up to date", zh: "当前已是最新版本"), systemImage: "checkmark.circle.fill")
                                 .foregroundStyle(.green)

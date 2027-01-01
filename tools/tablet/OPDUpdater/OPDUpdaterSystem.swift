@@ -309,6 +309,28 @@ public enum OPDSystemProbe {
         return nil
     }
 
+    static let mutatingCommands: Set<String> = [
+        "stage-next", "repair-companions", "update-companions", "commit-pending", "promote-stable", "rollback",
+        "init-builder", "reboot",
+    ]
+
+    static func lockOperation(_ command: String) throws -> Int32? {
+        // The CLI and launch daemon share a mount and one durable installation record.
+        let reader = command == "status" || command == "check"
+        guard reader || mutatingCommands.contains(command) else { return nil }
+        if (reader || command == "init-builder") && geteuid() != 0 &&
+            ProcessInfo.processInfo.environment["OPD_OTA_SUPPORT_DIR"] == nil { return nil }
+        try FileManager.default.createDirectory(at: supportDirURL, withIntermediateDirectories: true)
+        let path = supportDirURL.appendingPathComponent("mutation.lock").path
+        let mode = reader ? O_SHLOCK : O_EXLOCK
+        let fd = open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | mode | O_NONBLOCK, 0o600)
+        if fd < 0 && errno == EWOULDBLOCK {
+            throw OPDUpdaterSysError.stateInvalid("Updater busy. Retry after the current operation.")
+        }
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return fd
+    }
+
     public static func loadState() -> OPDUpdaterPersistentState {
         let path = supportDirURL.appendingPathComponent(OPDUpdaterConstants.stateFileName)
         guard let data = try? Data(contentsOf: path),
@@ -1259,7 +1281,7 @@ public final class OPDUpdaterEngine {
         let nextReplaced = state.nextWrittenBootSession != nil && state.nextWrittenBootSession == OPDSystemProbe.readBootSession()
         let canPromote = (buildInfo.boot == "esp" && currentSlot == "next" && bootGuard.confirmed && !bootGuard.tripped && state.pendingCommit == nil && !nextReplaced)
 
-        return OPDUpdaterStatus(
+        var result = OPDUpdaterStatus(
             updaterVersion: OPDUpdaterConstants.updaterVersion,
             daemonReachable: daemonReachable,
             buildInfo: buildInfo,
@@ -1275,6 +1297,8 @@ public final class OPDUpdaterEngine {
             lastRollback: state.lastRollback,
             installedComponentSha256: hashes
         )
+        result.startEntry = startEntry
+        return result
     }
 
     private static func verifyFirmware(_ req: OPDOtaFirmwareRequirement) -> (Bool, Bool) {
@@ -1390,7 +1414,7 @@ public final class OPDUpdaterEngine {
             ossOnly: ossOnly,
             includeComponents: includeComps
         )
-        return OPDCheckResult(
+        var result = OPDCheckResult(
             source: "github_releases",
             releaseTag: fetched.tag,
             signatureVerified: true,
@@ -1403,6 +1427,10 @@ public final class OPDUpdaterEngine {
             diffPlan: diff,
             assetUrls: fetched.assetUrls
         )
+        if channel == .stable, let (kits, _) = try? repairKits(result, on: st) {
+            result.repairCompanionIDs = kits.map(\.id)
+        }
+        return result
     }
 
     private static func writeBootConfig(_ text: String, to tomlURL: URL) throws {
@@ -1445,6 +1473,119 @@ public final class OPDUpdaterEngine {
         try OPDDurableFile.replace(dst: dst, with: tmp)
     }
 
+    private static func fetchAssets(_ plan: OPDDiffPlan, result: OPDCheckResult, localPkg: OPDLocalPackage?,
+                                    to dlDir: URL, onProgress: ((OPDProgressEvent) -> Void)?) throws -> [String: URL] {
+        var fetchedAssets: [String: URL] = [:]
+        let toDownload = plan.items.filter { $0.action == "download" }
+        var bytesDone: UInt64 = 0
+        let totalDl = max(plan.downloadBytes, 1)
+
+        for item in toDownload {
+            onProgress?(OPDProgressEvent(
+                stage: "download",
+                message: OPDL10n.s(en: "Fetching \(item.id)…", zh: "获取 \(item.id)…"),
+                fraction: 0.10 + 0.50 * (Double(bytesDone) / Double(totalDl)),
+                bytesDone: bytesDone,
+                bytesTotal: totalDl
+            ))
+            let dst = dlDir.appendingPathComponent(item.assetName)
+            if let lp = localPkg, let src = lp.assetLocalURLs[item.assetName] {
+                try FileManager.default.copyItem(at: src, to: dst)
+            } else if let urlStr = result.assetUrls[item.assetName], let url = URL(string: urlStr) {
+                try OPDGitHubReleaseClient.downloadFileSync(url: url, to: dst, expectedSize: item.size) { cur, _ in
+                    let tot = bytesDone &+ cur
+                    onProgress?(OPDProgressEvent(
+                        stage: "download",
+                        message: OPDL10n.s(en: "Download \(item.id)…", zh: "下载 \(item.id)…"),
+                        fraction: 0.10 + 0.50 * min(1.0, Double(tot) / Double(totalDl)),
+                        bytesDone: tot,
+                        bytesTotal: totalDl
+                    ))
+                }
+            } else {
+                throw OPDUpdaterSysError.invalidPackage("Missing asset \(item.assetName) in release \(result.manifest.release)")
+            }
+
+            let actualSha = try OPDOtaCrypto.sha256Hex(fileURL: dst)
+            guard actualSha.lowercased() == item.sha256.lowercased() else {
+                throw OPDUpdaterSysError.hashMismatch(item.assetName, expected: item.sha256, actual: actualSha)
+            }
+            fetchedAssets[item.assetName] = dst
+            bytesDone &+= item.size
+        }
+        return fetchedAssets
+    }
+
+    // A missing or damaged receipt cannot establish that the installed kits belong to this release.
+    private static func repairState(_ manifest: OPDOtaManifest) throws -> OPDUpdaterPersistentState {
+        let url = OPDSystemProbe.supportDirURL.appendingPathComponent(OPDUpdaterConstants.stateFileName)
+        let state = try JSONDecoder().decode(OPDUpdaterPersistentState.self, from: Data(contentsOf: url))
+        guard state.pendingCommit == nil,
+              state.lastCommittedRelease.map({ $0 == manifest.release }) ?? true,
+              state.lastCommittedGitSha.map({ $0.lowercased() == manifest.gitSha.lowercased() }) ?? true,
+              manifest.companions.allSatisfy({ kit in
+                  guard let hash = state.installedCompanionSha256[kit.id] else { return true }
+                  return hash.lowercased() == kit.sha256.lowercased()
+              }) else {
+            throw OPDUpdaterSysError.stateInvalid("Installation receipts differ or an update is pending")
+        }
+        return state
+    }
+
+    private static func repairKits(_ result: OPDCheckResult, on status: OPDUpdaterStatus) throws
+        -> (kits: [OPDOtaCompanion], state: OPDUpdaterPersistentState) {
+        guard result.canRepairCompanions(on: status) else {
+            throw OPDUpdaterSysError.stateInvalid("Repair requires the current signed stable release")
+        }
+        let state = try repairState(result.manifest)
+        var home: URL?
+        let kits = try result.manifest.companions.filter { app in
+            if app.id == "OPDTouchControl" {
+                return app.installPath == "/Applications/OPDTouchControl.app" && app.bundleId == OPDUpdaterConstants.trustedClientBundleID
+            }
+            guard optionalKits.contains(app.id) else { return false }
+            let path = try installPath(kitFiles(app)[0].target, home: &home)
+            return FileManager.default.fileExists(atPath: kitDestination(path).path)
+        }
+        guard !kits.isEmpty, Set(kits.map(\.id)).count == kits.count else {
+            throw OPDUpdaterSysError.stateInvalid("No unambiguous set of installed companion kits to repair")
+        }
+        return (kits, state)
+    }
+
+    /// Explicit repair downloads only companion archives, even when a matching receipt exists.
+    public static func repairCompanions(releaseTag: String, onProgress: ((OPDProgressEvent) -> Void)? = nil) throws -> OPDUpdaterStatus {
+        guard OPDGitHubReleaseHelper.isValidReleaseTag(releaseTag) else {
+            throw OPDUpdaterSysError.stateInvalid("Repair requires a stable release tag")
+        }
+        let awake = OPDSleepGuard.hold("OPD update: repairing installed companions")
+        defer { OPDSleepGuard.release(awake) }
+        let result = try check(channel: .stable, exactTag: releaseTag, ossOnly: true)
+        guard result.releaseTag == releaseTag, let ids = result.repairCompanionIDs, !ids.isEmpty else {
+            throw OPDUpdaterSysError.stateInvalid("No matching signed repair for this installation")
+        }
+        let kits = result.manifest.companions.filter { ids.contains($0.id) }
+        var selected = result.manifest
+        selected.companions = kits
+        let plan = OPDDiffPlanner.plan(manifest: selected, installedEspHashes: [:],
+                                       installedCompanionHashes: [:], ossOnly: true, includeComponents: false)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("opd-repair-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        _ = try fetchAssets(plan, result: result, localPkg: nil, to: dir, onProgress: onProgress)
+        let current = status()
+        let candidate = try repairKits(result, on: current)
+        guard candidate.kits == kits else {
+            throw OPDUpdaterSysError.stateInvalid("The installed kits changed. Check again.")
+        }
+        var state = candidate.state
+        onProgress?(OPDProgressEvent(stage: "stage_companions", message: OPDL10n.s(en: "Repairing companion apps…", zh: "正在修复随行组件…"), fraction: 0.92))
+        let installed = try installCompanions(from: dir, companions: kits, repair: true)
+        state.installedCompanionSha256.merge(installed) { _, new in new }
+        try OPDSystemProbe.saveState(state)
+        return current
+    }
+
     public static func stageNext(
         channel: OPDOtaChannel,
         releaseTag: String?,
@@ -1485,44 +1626,8 @@ public final class OPDUpdaterEngine {
         try FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dlDir) }
 
-        var fetchedAssets: [String: URL] = [:]
-        let toDownload = checkRes.diffPlan.items.filter { $0.action == "download" }
-        var bytesDone: UInt64 = 0
-        let totalDl = max(checkRes.diffPlan.downloadBytes, 1)
-
-        for item in toDownload {
-            onProgress?(OPDProgressEvent(
-                stage: "download",
-                message: OPDL10n.s(en: "Fetching \(item.id)…", zh: "获取 \(item.id)…"),
-                fraction: 0.10 + 0.50 * (Double(bytesDone) / Double(totalDl)),
-                bytesDone: bytesDone,
-                bytesTotal: totalDl
-            ))
-            let dst = dlDir.appendingPathComponent(item.assetName)
-            if let lp = localPkg, let src = lp.assetLocalURLs[item.assetName] {
-                try FileManager.default.copyItem(at: src, to: dst)
-            } else if let urlStr = checkRes.assetUrls[item.assetName], let url = URL(string: urlStr) {
-                try OPDGitHubReleaseClient.downloadFileSync(url: url, to: dst, expectedSize: item.size) { cur, _ in
-                    let tot = bytesDone &+ cur
-                    onProgress?(OPDProgressEvent(
-                        stage: "download",
-                        message: OPDL10n.s(en: "Download \(item.id)…", zh: "下载 \(item.id)…"),
-                        fraction: 0.10 + 0.50 * min(1.0, Double(tot) / Double(totalDl)),
-                        bytesDone: tot,
-                        bytesTotal: totalDl
-                    ))
-                }
-            } else {
-                throw OPDUpdaterSysError.invalidPackage("Missing asset \(item.assetName) in release \(manifest.release)")
-            }
-
-            let actualSha = try OPDOtaCrypto.sha256Hex(fileURL: dst)
-            guard actualSha.lowercased() == item.sha256.lowercased() else {
-                throw OPDUpdaterSysError.hashMismatch(item.assetName, expected: item.sha256, actual: actualSha)
-            }
-            fetchedAssets[item.assetName] = dst
-            bytesDone &+= item.size
-        }
+        var fetchedAssets = try fetchAssets(checkRes.diffPlan, result: checkRes, localPkg: localPkg,
+                                            to: dlDir, onProgress: onProgress)
 
         let curSt = status()
         var effectiveComponents = (ossOnly && (curSt.buildInfo.boot != "esp" || !curSt.buildInfo.espFound)) ? [] : manifest.components
@@ -1846,6 +1951,15 @@ public final class OPDUpdaterEngine {
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
+    private static let optionalKits: Set<String> = ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"]
+
+    private static func installPath(_ path: String, home: inout URL?) throws -> String {
+        guard path.hasPrefix("~/") else { return path }
+        let resolved = try home ?? primaryKitHome()
+        home = resolved
+        return resolved.appendingPathComponent(String(path.dropFirst(2)), isDirectory: false).path
+    }
+
     private static func kitDestination(_ path: String) -> URL {
         if let esp = ProcessInfo.processInfo.environment["OPD_OTA_MOCK_ESP_DIR"] {
             return URL(fileURLWithPath: esp).appendingPathComponent("installed").appendingPathComponent(path)
@@ -1879,7 +1993,8 @@ public final class OPDUpdaterEngine {
         fputs("[opd-updaterd] launchd did not load \(label); it starts at the next boot\n", stderr)
     }
 
-    public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false) throws -> [String: String] {
+    public static func installCompanions(from dir: URL, companions: [OPDOtaCompanion], reloadProcesses: Bool = false,
+                                         repair: Bool = false) throws -> [String: String] {
         let awake = OPDSleepGuard.hold("OPD update: installing companion apps")
         defer { OPDSleepGuard.release(awake) }
         let fm = FileManager.default
@@ -1893,13 +2008,6 @@ public final class OPDUpdaterEngine {
         var daemonBinaryUpdated = false
         var files: [(source: URL, target: URL)] = []
         var primaryHome: URL?
-        func installPath(_ path: String) throws -> String {
-            guard path.hasPrefix("~/") else { return path }
-            let home = try primaryHome ?? primaryKitHome()
-            primaryHome = home
-            return home.appendingPathComponent(String(path.dropFirst(2)), isDirectory: false).path
-        }
-
         for app in companions {
             let archive = dir.appendingPathComponent(app.assetName)
             let sha = try OPDOtaCrypto.sha256Hex(fileURL: archive)
@@ -1907,11 +2015,12 @@ public final class OPDUpdaterEngine {
                 throw OPDUpdaterSysError.hashMismatch(app.assetName, expected: app.sha256, actual: sha)
             }
             let members = kitFiles(app)
-            let primaryPath = try installPath(members[0].target)
+            let primaryPath = try installPath(members[0].target, home: &primaryHome)
             let targetURL = kitDestination(primaryPath)
             // Optional kits only update existing installations. In particular, never enable
             // the login plugin or install a camera agent on a machine without one.
-            if ["OPDUnlock", "OPDCamera", "opd-hw-check", "OPDPenBridge"].contains(app.id) && !fm.fileExists(atPath: targetURL.path) {
+            if optionalKits.contains(app.id) && !fm.fileExists(atPath: targetURL.path) {
+                if repair { throw OPDUpdaterSysError.stateInvalid("Selected companion disappeared. Check again.") }
                 continue
             }
             let stage = scratch.appendingPathComponent(UUID().uuidString)
@@ -1932,7 +2041,7 @@ public final class OPDUpdaterEngine {
             var staged = Set<String>()
             for member in members {
                 var source = stage.appendingPathComponent(member.name)
-                let target = kitDestination(try installPath(member.target))
+                let target = kitDestination(try installPath(member.target, home: &primaryHome))
                 guard fm.fileExists(atPath: source.path),
                       try source.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink != true else {
                     throw OPDUpdaterSysError.invalidPackage("Missing or linked kit member: \(member.name)")
@@ -2034,8 +2143,8 @@ public final class OPDUpdaterEngine {
             }
             throw error
         }
-        // L-21: Swap disk bundles FIRST, then trigger clean post-swap respawn so LaunchAgent/launchd loads the new inode.
-        if !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" &&
+        // A repair can replace the calling app and this service together. Both start from the new files on reboot.
+        if !repair && !isolated && ProcessInfo.processInfo.environment["OPD_OTA_ALLOW_ADHOC_TEST"] != "1" &&
             (reloadProcesses || !installedHashes.isEmpty) {
             for procName in toReload {
                 let delay: TimeInterval = (procName == "OPDTouchControl") ? 1.0 : 0.2
@@ -2354,7 +2463,7 @@ public final class OPDUpdaterDaemon {
         }
 
         let peer = verifyPeerAuthorized(fd)
-        let isMutating = ["stage-next", "promote-stable", "rollback", "commit-pending", "update-companions", "init-builder", "reboot"].contains(cmd)
+        let isMutating = OPDSystemProbe.mutatingCommands.contains(cmd)
         if isMutating && !peer.isRoot && !peer.isTrustedApp {
             let err = OPDCommandEnvelope<String>(ok: false, command: cmd, error: "unauthorized", detail: "Peer failed MH8YJ23A45 OPDTouchControl code-signature verification")
             if let d = try? JSONEncoder().encode(err) { writeLine(fd, d) }
@@ -2366,6 +2475,8 @@ public final class OPDUpdaterDaemon {
 
         let enc = JSONEncoder()
         do {
+            let lock = try OPDSystemProbe.lockOperation(cmd)
+            defer { if let lock { close(lock) } }
             switch cmd {
             case "status":
                 let st = OPDUpdaterEngine.status(daemonReachable: true)
@@ -2376,6 +2487,16 @@ public final class OPDUpdaterDaemon {
                 let ossOnly = (obj["ossOnly"] as? Bool) ?? false
                 let res = try OPDUpdaterEngine.check(channel: ch, localPath: localPath, ossOnly: ossOnly)
                 writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: res)))
+            case "repair-companions":
+                guard let release = obj["release"] as? String, obj["localPath"] == nil,
+                      obj["channel"] as? String == "stable" else {
+                    throw OPDUpdaterSysError.stateInvalid("Repair requires an online stable release")
+                }
+                var st = try OPDUpdaterEngine.repairCompanions(releaseTag: release) { ev in
+                    if let d = try? enc.encode(ev) { writeLine(fd, d) }
+                }
+                st.daemonReachable = true
+                writeLine(fd, try enc.encode(OPDCommandEnvelope(ok: true, command: cmd, data: st)))
             case "stage-next":
                 let ch = OPDOtaChannel(rawValue: (obj["channel"] as? String) ?? "stable") ?? .stable
                 let rel = obj["release"] as? String
@@ -2423,6 +2544,8 @@ public final class OPDUpdaterDaemon {
     public static func runForever(socketPath: String = OPDUpdaterConstants.socketPath) throws -> Never {
         // Boot-time deferred atomic companion switch (or automatic rollback detection)
         do {
+            let lock = try OPDSystemProbe.lockOperation("commit-pending")
+            defer { if let lock { close(lock) } }
             let action = try OPDUpdaterEngine.applyPending()
             fputs("[opd-updaterd] startup commit-pending -> \(action)\n", stderr)
         } catch {

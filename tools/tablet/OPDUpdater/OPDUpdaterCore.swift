@@ -13,7 +13,7 @@ public enum OPDUpdaterConstants {
     public static let githubReleasesAPI = "https://api.github.com/repos/459217974/OPPO-Pad-Mini-macOS-Release/releases"
     /// Start of the error for a release list without a signed release. The panel recognizes it.
     public static let noReleaseErrorPrefix = "No signed OTA release found on GitHub Releases"
-    public static let updaterVersion = "2.1.0"
+    public static let updaterVersion = "2.1.1"
     public static let supportedSchemaVersion = 2
     public static let currentAbiEpoch = 1
     public static let expectedTeamID = "MH8YJ23A45"
@@ -274,11 +274,18 @@ public struct OPDOtaManifest: Codable, Equatable, Sendable {
         self.sourceBuild = sourceBuild
     }
 
+    /// Kernel build info can use an abbreviated commit while the release carries the full hash.
+    func matchesRevision(_ revision: String) -> Bool {
+        let a = revision.lowercased(), b = gitSha.lowercased()
+        guard [a, b].allSatisfy({ (8...40).contains($0.utf8.count) && $0.allSatisfy(\.isHexDigit) }) else { return false }
+        return a.hasPrefix(b) || b.hasPrefix(a)
+    }
+
     func hasUpdate(for build: OPDBuildInfo, diff: OPDDiffPlan, installedCompanionHashes: [String: String]) -> Bool {
         if build.release != "unknown" {
             // An older release is never an update, although its revision differs as well. "unknown" names no revision.
             let order = OPDSemVer.compare(release, build.release)
-            return order > 0 || (order == 0 && !gitSha.isEmpty && gitSha != "unknown" && !build.git.hasPrefix(gitSha))
+            return order > 0 || (order == 0 && !gitSha.isEmpty && gitSha != "unknown" && !matchesRevision(build.git))
         }
 
         // "unknown" has no version ordering. A signed release may still differ
@@ -576,6 +583,8 @@ public struct OPDUpdaterStatus: Codable, Equatable, Sendable {
     public var pendingCommit: OPDPendingCommitRecord?
     public var lastRollback: OPDRollbackRecord?
     public var installedComponentSha256: [String: String]
+    /// Effective startup entry, including the choice inside the startup-disk picker.
+    public var startEntry: String?
 
     public init(
         updaterVersion: String = OPDUpdaterConstants.updaterVersion,
@@ -620,6 +629,29 @@ public struct OPDCheckResult: Codable, Equatable, Sendable {
     public var blockers: [OPDGateBlocker]
     public var diffPlan: OPDDiffPlan
     public var assetUrls: [String: String]
+    /// Present only when the service found eligible kits and matching installation receipts.
+    public var repairCompanionIDs: [String]?
+
+    public func canRepairCompanions(on status: OPDUpdaterStatus) -> Bool {
+        let build = status.buildInfo
+        let boot = status.bootGuard
+        let fields = Set(boot.raw.split(whereSeparator: { $0.isWhitespace }))
+        let stable = (boot.state == "valid" && boot.slot == "stable") || (boot.state == "empty" && boot.slot == "none")
+        let slots = build.raw.split(whereSeparator: { $0.isWhitespace }).filter { $0.hasPrefix("slot=") }
+        guard source == "github_releases", signatureVerified, !updateAvailable,
+              manifest.channel == "stable", releaseTag == manifest.release, manifest.release == build.release,
+              let version = OPDSemVer.parse(manifest.release), version.prerelease == nil,
+              !manifest.companions.isEmpty, manifest.companions.allSatisfy({ $0.teamId == OPDUpdaterConstants.expectedTeamID }),
+              blockers.allSatisfy({ $0.code == .builderNotReady }),
+              build.boot == "esp", build.espFound, status.currentSlot == "stable", slots.allSatisfy({ $0 == "slot=stable" }),
+              (status.startEntry ?? status.defaultEntry) == "macos-stable", status.pendingCommit == nil,
+              boot.sdamOk, stable, !boot.pending, !boot.tripped, boot.fails == 0,
+              boot.state == "empty" || boot.confirmed,
+              fields.contains("state=" + boot.state), fields.contains("slot=" + boot.slot),
+              fields.contains("pending=0"), fields.contains("tripped=0"), fields.contains("fails=0"),
+              manifest.matchesRevision(build.git) else { return false }
+        return true
+    }
 
     public init(
         source: String,

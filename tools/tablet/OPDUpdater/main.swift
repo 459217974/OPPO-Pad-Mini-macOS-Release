@@ -35,6 +35,7 @@ private func usage() {
       rollback [--json]
       init-builder [--workspace <dir>] [--repo-dir <dir>] [--fw-dir <dir>] [--esp-dir <dir>] [--runtime-dir <dir>] [--skip-clone] [--skip-kernelcache] [--json]
       install-daemon [--app <path>] [--json]
+      repair-companions --release <tag> [--json] [--progress-ndjson]
       update-companions --from <dir> [--json]
       daemon [--socket <path>]
     """
@@ -63,6 +64,8 @@ struct OPDUpdaterCLI {
         let channel = OPDOtaChannel(rawValue: channelStr) ?? .stable
 
         do {
+            let lock = try OPDSystemProbe.lockOperation(cmd)
+            defer { if let lock { close(lock) } }
             switch cmd {
             case "daemon":
                 let sock = flagValue("--socket") ?? OPDUpdaterConstants.socketPath
@@ -85,6 +88,19 @@ struct OPDUpdaterCLI {
                     for b in res.blockers {
                         print("  BLOCKER [\(b.code.rawValue)] \(b.title): \(b.detail)")
                     }
+                }
+
+            case "repair-companions":
+                guard let release = flagValue("--release"), !rest.contains("--local"), channelStr == "stable" else {
+                    throw OPDUpdaterSysError.stateInvalid("repair-companions requires --release <stable tag>")
+                }
+                let st = try OPDUpdaterEngine.repairCompanions(releaseTag: release) { ev in
+                    if wantProgress { printNDJSON(ev) }
+                }
+                if wantJSON || wantProgress {
+                    printJSON(OPDCommandEnvelope(ok: true, command: cmd, data: st))
+                } else {
+                    print("Companion apps repaired. Restart to use the installed files.")
                 }
 
             case "stage-next":
