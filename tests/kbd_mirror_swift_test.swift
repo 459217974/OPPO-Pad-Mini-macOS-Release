@@ -14,14 +14,29 @@ private final class RecordingHID: OPDKeyboardHID {
     nonisolated let isTouchScreenTouched = false
     nonisolated func forgetTouches() { calls += 1 }
     nonisolated(unsafe) var calls = 0
+    nonisolated(unsafe) var primary = NSRect.zero
+    nonisolated(unsafe) var secondary = NSRect.zero
 
     nonisolated func setTouchMode(_ newMode: UInt32) { calls += 1 }
     nonisolated func sendKeyStateMods(_ mods: UInt8, keys: UnsafePointer<UInt8>?, count: UInt32) -> Bool { calls += 1; return true }
     nonisolated func sendConsumerTap(_ usage: UInt16) -> Bool { calls += 1; return true }
     nonisolated func clearAllKeys() -> Bool { calls += 1; return true }
-    nonisolated func syncLogicalPanelFrame(_ p: NSRect, inScreenFrame s: NSRect, rotationDeg: Int32) -> Bool { calls += 1; return true }
-    nonisolated func syncSecondaryLogicalPanelFrame(_ p: NSRect, inScreenFrame s: NSRect, rotationDeg: Int32) -> Bool { calls += 1; return true }
-    nonisolated func clearDirectTouchRect() -> Bool { calls += 1; return true }
+    nonisolated func syncLogicalPanelFrame(_ p: NSRect, inScreenFrame s: NSRect, rotationDeg: Int32) -> Bool {
+        calls += 1
+        primary = p
+        return true
+    }
+    nonisolated func syncSecondaryLogicalPanelFrame(_ p: NSRect, inScreenFrame s: NSRect, rotationDeg: Int32) -> Bool {
+        calls += 1
+        secondary = p
+        return true
+    }
+    nonisolated func clearDirectTouchRect() -> Bool {
+        calls += 1
+        primary = .zero
+        secondary = .zero
+        return true
+    }
 }
 
 @available(macOS 26.0, *)
@@ -35,6 +50,59 @@ struct KeyboardMirrorTest {
             fputs("FAIL [line \(line)]: \(msg)\n", stderr)
             failures += 1
         }
+    }
+
+    // --capsule orders nonactivating panels on the current desktop. The driver stays disconnected.
+    static func checkCapsule() {
+        let hid = RecordingHID()
+        let kbd = OPDKeyboardController(bridge: hid)
+        kbd.windowAvoidanceEnabled = false
+        kbd.keySoundEnabled = false
+        kbd.presentationMode = .docked
+        kbd.showEdgeCapsule = false
+        kbd.start()
+        defer { kbd.stop() }
+
+        func checkHidden(_ reason: String) {
+            let frames = NSApp.windows.filter { $0.isVisible && $0.frame.size == NSSize(width: 48, height: 48) }
+            check(!kbd.isVisible && frames.count == 1, "\(reason): one visible capsule")
+            check(hid.primary == frames.first?.frame && hid.secondary == .zero,
+                  "\(reason): only the capsule accepts direct touches")
+        }
+
+        kbd.show(animated: false)
+        kbd.showEdgeCapsule = true
+        check(hid.primary == kbd.currentPanelFrame, "the open keyboard keeps its zone")
+        kbd.hide(animated: false, manual: true)
+        checkHidden("enabled while open")
+        kbd.showEdgeCapsule = false
+        check(hid.primary == .zero && hid.secondary == .zero, "disabling clears both zones")
+        kbd.showEdgeCapsule = true
+        checkHidden("enabled while hidden")
+        kbd.presentationMode = .split
+        kbd.show(animated: false)
+        check(!hid.primary.isEmpty && !hid.secondary.isEmpty, "both wings accept direct touches")
+        kbd.hide(animated: false)
+        checkHidden("split keyboard dismissed")
+        kbd.hide(animated: false)
+        checkHidden("already hidden")
+        kbd.presentationMode = .docked
+        kbd.show(animated: false)
+        kbd.onVisibilityChanged = { [weak kbd] visible in
+            if !visible { kbd?.show(animated: false) }
+        }
+        kbd.hide(animated: false)
+        kbd.onVisibilityChanged = nil
+        check(kbd.visibleDockedFrame != nil && hid.primary == kbd.currentPanelFrame,
+              "a show from the visibility callback keeps its panel and zone")
+        kbd.hide(animated: false)
+        kbd.stop()
+        check(hid.primary == .zero && hid.secondary == .zero, "stopping clears both zones")
+        kbd.start()
+        kbd.show(animated: false)
+        kbd.stop()
+        check(!kbd.isVisible && hid.primary == .zero && hid.secondary == .zero,
+              "stopping with the keyboard open leaves no zone")
     }
 
     static func main() {
@@ -116,6 +184,7 @@ struct KeyboardMirrorTest {
         check(!relaunched.keyFlickEnabled && relaunched.longPressVariantsEnabled && !relaunched.spaceCursorEnabled,
               "touch gesture settings survive a relaunch")
 
+        if CommandLine.arguments.contains("--capsule") { checkCapsule() }
         if failures > 0 { exit(1) }
         print("PASS: kbd_mirror_swift_test")
     }

@@ -1462,7 +1462,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     func stop() {
         guard isRunning else { return }
         windowAvoider.stop()
-        hide(animated: false, manual: false)
+        isRunning = false
+        bridge?.clearDirectTouchRect()
+        hidePanel(animated: false, manual: false)
         undoHighlightWork?.cancel()
         undoHighlightWork = nil
         inputSources.stop()
@@ -1475,7 +1477,6 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         edgeCapsulePanel?.orderOut(nil)
         edgeCapsulePanel = nil
         edgeCapsuleHost = nil
-        isRunning = false
     }
 
     // MARK: - Mirroring the standalone keyboard
@@ -1991,6 +1992,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
             sendToStandalone?(manual ? "hide" : "hide:auto")
             return
         }
+        hidePanel(animated: animated, manual: manual)
+    }
+
+    private func hidePanel(animated: Bool, manual: Bool) {
         dismissPopover()
         keyboardViewDidHideCallout()
         calloutPanel.orderOut(nil)
@@ -1998,10 +2003,9 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         keyView.acceptsKeys = false
         keyView.resetAllInputState(sendClear: true)
         applyContextKind(.normal)
-        bridge?.clearDirectTouchRect()
-        statusDidChange()
 
         guard isVisible else {
+            syncDirectTouchRectToKernel(panelFrame: panel.frame, force: true)
             // A fade-out may still be running. Its completion orders the panel out, so its generation stays valid.
             keyView.suspendAudio()
             return
@@ -2012,10 +2016,12 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         // A transparent panel would still take the taps meant for the window below it.
         panel.ignoresMouseEvents = true
         keyView.suspendAudio()
-        updateEdgeCapsuleAppearance()
+        // The capsule can be enabled while the keyboard is open. Publish its zone once it is visible.
+        updateEdgeCapsuleVisibility()
         updateWindowAvoidance()
         onVisibilityChanged?(false)
         if manual { onManualDismiss?() }
+        guard visibilityGeneration == gen, !isVisible else { return }
 
         if animated {
             let slide = CABasicAnimation(keyPath: "transform")
