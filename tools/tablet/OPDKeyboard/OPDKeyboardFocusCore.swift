@@ -340,10 +340,13 @@ struct OPDFocusPin: Equatable, Sendable {
     }
 
     private func retapFrame(_ field: OPDFocusElement) -> CGRect? {
-        guard field.owner == .app, field.isEditable, field.kind == .normal || field.kind == .search,
+        guard field.owner == .app, field.isEditable,
               field.role == "AXTextField" || field.role == "AXTextArea" || field.role == "AXSearchField",
               let frame = field.frame, frame.width > 1, frame.height > 1 else { return nil }
-        return frame
+        switch field.kind {
+        case .normal, .search, .email, .url, .messaging: return frame
+        case .password, .terminal: return nil
+        }
     }
 
     mutating func observeDismissedField(_ field: OPDFocusElement) -> Bool {
@@ -372,6 +375,18 @@ struct OPDFocusPin: Equatable, Sendable {
 }
 
 enum OPDKeyboardFocusPolicy {
+    /// A generic address label can also name an email field.
+    static func addressKind(lowercased desc: String) -> OPDInputContextKind? {
+        if desc.contains("url") || desc.contains("网址") || desc.contains("http") || desc.contains("website") {
+            return .url
+        }
+        if desc.contains("email") || desc.contains("e-mail") || desc.contains("邮箱") ||
+            desc.contains("邮件地址") || desc.contains("电邮地址") {
+            return .email
+        }
+        return desc.contains("address") || desc.contains("地址") ? .url : nil
+    }
+
     /// A selectable text view can move its selection without accepting text. Unknown
     /// attributes and zero-sized input proxies keep the role's normal focus behavior.
     static func isReadOnlyTextArea(role: String, subrole: String?, owner: OPDInputOwner,

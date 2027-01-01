@@ -169,6 +169,7 @@ struct KeyboardFocusCoreTest {
         testPasswordLayout()
         testManualShow()
         testManualDismissal()
+        testAddressKind()
         testDismissedWindowRetap()
         testUserChoices()
         testLift()
@@ -382,6 +383,16 @@ struct KeyboardFocusCoreTest {
         check(n.look(.unavailable, lockHolder) == .keep && n.manualDismissal.isActive, "no element")
     }
 
+    static func testAddressKind() {
+        for label in ["Email address", "E-mail address", "邮箱地址", "电子邮件地址", "电邮地址", "邮箱"] {
+            check(OPDKeyboardFocusPolicy.addressKind(lowercased: label.lowercased()) == .email, "email label: \(label)")
+        }
+        for label in ["Website address", "网址", "地址", "https://email.invalid", "URL or email"] {
+            check(OPDKeyboardFocusPolicy.addressKind(lowercased: label.lowercased()) == .url, "web label: \(label)")
+        }
+        check(OPDKeyboardFocusPolicy.addressKind(lowercased: "搜索") == nil, "leave search to its own rule")
+    }
+
     static func testDismissedWindowRetap() {
         var pin = OPDFocusPin()
         let home = CGRect(x: 95, y: 124, width: 466, height: 88)
@@ -401,10 +412,20 @@ struct KeyboardFocusCoreTest {
         pin.end()
         check(!pin.containsRetap(area(home), at: point), "expired dismissal")
 
+        for kind in [OPDInputContextKind.password, .terminal] {
+            let special = OPDFocusElement(owner: .app, role: "AXTextField", isEditable: true,
+                                          kind: kind, frame: home, identity: 8)
+            pin.begin()
+            check(pin.observeDismissedField(special) && !pin.confirmsRetap, "special input keeps tap detection")
+            check(!pin.containsRetap(.element(special), at: point), "a special input does not confirm a tap")
+        }
         let editors: [(String, String, OPDInputContextKind)] = [
             ("AXTextArea", "", .normal), ("AXTextField", "", .normal),
             ("AXTextField", "AXSearchField", .search), ("AXSearchField", "", .search),
-            ("AXTextField", "", .search)
+            ("AXTextField", "", .search),
+            ("AXTextField", "", .url), ("AXTextArea", "", .url),
+            ("AXTextField", "", .email), ("AXTextArea", "", .email),
+            ("AXTextField", "", .messaging), ("AXTextArea", "", .messaging)
         ]
         for (role, subrole, kind) in editors {
             var field = OPDFocusElement(owner: .app, role: role, subrole: subrole, isEditable: true,

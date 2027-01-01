@@ -1529,10 +1529,8 @@ final class OPDFocusMonitor {
                 let desc = ((copyStringAttrStatic(element, attr: kAXDescriptionAttribute) ?? "") + " " +
                             (copyStringAttrStatic(element, attr: kAXPlaceholderValueAttribute) ?? "") + " " +
                             (copyStringAttrStatic(element, attr: kAXTitleAttribute) ?? "")).lowercased()
-                if desc.contains("url") || desc.contains("address") || desc.contains("地址") || desc.contains("网址") || desc.contains("http") || desc.contains("website") {
-                    kind = .url
-                } else if desc.contains("email") || desc.contains("e-mail") || desc.contains("邮箱") {
-                    kind = .email
+                if let address = OPDKeyboardFocusPolicy.addressKind(lowercased: desc) {
+                    kind = address
                 } else if desc.contains("search") || desc.contains("搜索") || desc.contains("查找") {
                     kind = .search
                 } else if terminalBundles.contains(bundleID) || role == "AXTextArea" && (desc.contains("terminal") || desc.contains("shell") || desc.contains("editor")) {
