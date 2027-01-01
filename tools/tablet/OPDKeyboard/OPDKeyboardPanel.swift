@@ -1282,8 +1282,10 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         floating ? 38.0 : 44.0
     }
 
+    private static let contentInset: CGFloat = 4
+
     private func layoutContainerSubviews(in size: NSSize) {
-        let inset: CGFloat = 4.0
+        let inset = Self.contentInset
         let innerW = max(20, size.width - inset * 2)
         let innerH = max(40, size.height - inset * 2)
         let floating = (presentationMode == .floating)
@@ -1562,7 +1564,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         }
     }
 
-    private var currentStatus: OPDKeyboardStatus {
+    var currentStatus: OPDKeyboardStatus {
         let windows: [NSWindow?] = [popoverPanel, edgeCapsulePanel]
         let primary = isVisible && panel.isVisible ? panelHitFrames : []
         let overlays = windows.compactMap { $0 }.filter(\.isVisible).map(\.frame)
@@ -2064,9 +2066,11 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
     }
 
     private var panelHitFrames: [NSRect] {
-        let frame = panel.frame
+        primaryFrames(in: panel.frame, content: keyView.frame)
+    }
+
+    private func primaryFrames(in frame: NSRect, content: NSRect) -> [NSRect] {
         guard presentationMode == .split else { return [frame] }
-        let content = keyView.frame
         let wing = content.minX + OPDKeyboardLayoutBuilder.splitCardWidth(content.width)
         return [frame.divided(atDistance: wing, from: .minXEdge).slice,
                 frame.divided(atDistance: wing, from: .maxXEdge).slice]
@@ -2081,14 +2085,21 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
         return false
     }
 
-    /// A remote status lists the keyboard first, followed by any popover and edge capsule.
-    var visibleDockedFrame: NSRect? {
-        guard isVisible, presentationMode == .docked, opdBuiltinNSScreen() != nil else { return nil }
-        if isRunning { return panel.isVisible ? panel.frame : nil }
+    /// Only the bottom panels cover a form. A split keyboard leaves its center open.
+    func bottomKeyboardFrame(over form: NSRect) -> NSRect? {
+        guard isVisible, presentationMode != .floating, opdBuiltinNSScreen() != nil else { return nil }
+        if isRunning {
+            guard panel.isVisible else { return nil }
+            return panelHitFrames.first { form.intersects($0) }
+        }
         guard let status = mirroredStatus, status.isVisible,
-              status.presentationMode == presentationMode.rawValue,
-              let frame = status.frames.first?.rect, frame == computeDesktopFrame() else { return nil }
-        return frame
+              status.presentationMode == presentationMode.rawValue else { return nil }
+        let frame = computeDesktopFrame()
+        let content = NSRect(origin: .zero, size: frame.size).insetBy(dx: Self.contentInset, dy: 0)
+        let panels = primaryFrames(in: frame, content: content)
+        // The report lists the panels before any popover or edge capsule.
+        guard status.frames.prefix(panels.count).map(\.rect) == panels else { return nil }
+        return panels.first { form.intersects($0) }
     }
 
     var currentPanelFrame: NSRect { panel.frame }

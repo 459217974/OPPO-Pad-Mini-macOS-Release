@@ -241,7 +241,7 @@ struct OPDKeyboardSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .padding(.bottom, opdKeyboardFormInset(formRect, docked: kbd.visibleDockedFrame))
+        .padding(.bottom, opdKeyboardFormInset(formRect, docked: kbd.bottomKeyboardFrame(over: formRect)))
         // Measure the full page so the inset cannot shrink its own input.
         .background(OPDKeyboardFormBounds(rect: $formRect).allowsHitTesting(false))
         .onAppear { trusted = kbd.isAccessibilityTrusted }

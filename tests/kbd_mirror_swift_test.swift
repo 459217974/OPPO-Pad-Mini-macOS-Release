@@ -52,6 +52,44 @@ struct KeyboardMirrorTest {
         }
     }
 
+    static func checkSplitForm(_ kbd: OPDKeyboardController) {
+        let frame = kbd.currentPanelFrame
+        let gap = NSRect(x: frame.midX - 1, y: frame.midY - 1, width: 2, height: 2)
+        check(kbd.bottomKeyboardFrame(over: frame)?.maxY == frame.maxY, "split keyboard covers the form")
+        check(kbd.bottomKeyboardFrame(over: gap) == nil, "the center gap stays open")
+
+        guard var status = OPDKeyboardStatus.decode(kbd.currentStatus.encoded()), status.frames.count == 2 else {
+            check(false, "split keyboard reports both sides")
+            return
+        }
+        let left = status.frames[0].rect, right = status.frames[1].rect
+        let hid = RecordingHID()
+        let mirror = OPDKeyboardController(bridge: hid)
+        var sent: [String] = []
+        mirror.beginMirroring { sent.append($0) }
+        defer { mirror.endMirroring() }
+        func apply(_ frames: [NSRect]) {
+            status.frames = frames.map { .init($0) }
+            mirror.applyMirroredStatus(status)
+        }
+        apply([left, right, gap])
+        check(mirror.bottomKeyboardFrame(over: left) == left, "left side covers the form")
+        check(mirror.bottomKeyboardFrame(over: right) == right, "right side covers the form")
+        check(mirror.bottomKeyboardFrame(over: gap) == nil, "a popover in the gap is not a keyboard")
+        for invalid in [[left], [right, left], [left, left], [left.offsetBy(dx: 1, dy: 0), right]] {
+            apply(invalid)
+            check(mirror.bottomKeyboardFrame(over: frame) == nil, "ignore stale or incomplete geometry")
+        }
+        status.isVisible = false
+        apply([left, right])
+        check(mirror.bottomKeyboardFrame(over: frame) == nil, "hidden keyboard")
+        status.isVisible = true
+        status.presentationMode = OPDKeyboardPresentationMode.floating.rawValue
+        apply([frame])
+        check(mirror.bottomKeyboardFrame(over: frame) == nil, "floating keyboard")
+        check(sent == ["status:publish"] && hid.calls == 0, "reading form geometry has no side effects")
+    }
+
     // --capsule orders nonactivating panels on the current desktop. The driver stays disconnected.
     static func checkCapsule() {
         let hid = RecordingHID()
@@ -82,6 +120,7 @@ struct KeyboardMirrorTest {
         kbd.presentationMode = .split
         kbd.show(animated: false)
         check(!hid.primary.isEmpty && !hid.secondary.isEmpty, "both wings accept direct touches")
+        checkSplitForm(kbd)
         kbd.hide(animated: false)
         checkHidden("split keyboard dismissed")
         kbd.hide(animated: false)
@@ -93,7 +132,7 @@ struct KeyboardMirrorTest {
         }
         kbd.hide(animated: false)
         kbd.onVisibilityChanged = nil
-        check(kbd.visibleDockedFrame != nil && hid.primary == kbd.currentPanelFrame,
+        check(kbd.bottomKeyboardFrame(over: kbd.currentPanelFrame) == kbd.currentPanelFrame && hid.primary == kbd.currentPanelFrame,
               "a show from the visibility callback keeps its panel and zone")
         kbd.hide(animated: false)
         kbd.stop()
