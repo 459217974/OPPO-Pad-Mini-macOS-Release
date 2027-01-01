@@ -239,6 +239,58 @@ public final class BenchmarkRunner: ObservableObject {
         return try enc.encode(value)
     }
 
+    // The two comparison inputs may coincide. Each output must name a separate file.
+    static func reportPathsConflict(inputs: [String], outputs: [String]) -> Bool {
+        if outputs.isEmpty { return false }
+        let sources = inputs.compactMap(reportURL)
+        guard sources.count == inputs.count else { return true }
+        var targets: [URL] = []
+        for path in outputs {
+            guard let target = reportURL(path) else { return true }
+            if sources.contains(where: { sameReportFile($0, target) }) { return true }
+            for other in targets {
+                // One output cannot be the directory containing another output.
+                var a = target, b = other
+                let depth = a.pathComponents.count - b.pathComponents.count
+                for _ in 0..<max(0, depth) { a.deleteLastPathComponent() }
+                for _ in 0..<max(0, -depth) { b.deleteLastPathComponent() }
+                if sameReportFile(a, b) { return true }
+            }
+            targets.append(target)
+        }
+        return false
+    }
+
+    private static func reportURL(_ path: String) -> URL? {
+        // Match the writer's URL construction. Resolve the existing prefix before adding new directories.
+        var prefix = URL(fileURLWithPath: path).path as NSString
+        var missing: [String] = []
+        while prefix.length > 1 && !FileManager.default.fileExists(atPath: prefix as String) {
+            // A dangling link can create a destination shared by another report.
+            if (try? FileManager.default.destinationOfSymbolicLink(atPath: prefix as String)) != nil { return nil }
+            missing.append(prefix.lastPathComponent)
+            prefix = prefix.deletingLastPathComponent as NSString
+        }
+        var url = URL(fileURLWithPath: prefix as String).resolvingSymlinksInPath()
+        for part in missing.reversed() { url.appendPathComponent(part) }
+        return url.standardizedFileURL
+    }
+
+    private static func sameReportFile(_ lhs: URL, _ rhs: URL) -> Bool {
+        if lhs.path == rhs.path { return true }
+        if let a = try? lhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier,
+           let b = try? rhs.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier {
+            return a.isEqual(b)
+        }
+        // A new output and its parent directory may not exist yet.
+        guard lhs.path.caseInsensitiveCompare(rhs.path) == .orderedSame else { return false }
+        var dir = lhs.deletingLastPathComponent()
+        while dir.path != "/" && !FileManager.default.fileExists(atPath: dir.path) {
+            dir.deleteLastPathComponent()
+        }
+        return (try? dir.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames) == false
+    }
+
     static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
         let data = try encodeJSON(value)
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)

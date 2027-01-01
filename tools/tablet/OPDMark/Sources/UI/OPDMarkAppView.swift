@@ -6,6 +6,25 @@ import AppKit
 import Charts
 import UniformTypeIdentifiers
 
+private final class OPDMarkSaveValidator: NSObject, NSOpenSavePanelDelegate {
+    static let message = "Choose another file. Do not replace the baseline or save through a broken link."
+    private let inputs: [String]
+
+    init(baseline: String?) {
+        inputs = [baseline].compactMap { $0 }
+    }
+
+    func blocks(_ url: URL) -> Bool {
+        BenchmarkRunner.reportPathsConflict(inputs: inputs, outputs: [url.path])
+    }
+
+    func panel(_ sender: Any, validate url: URL) throws {
+        if blocks(url) {
+            throw NSError(domain: "OPDMark", code: 1, userInfo: [NSLocalizedDescriptionKey: Self.message])
+        }
+    }
+}
+
 public struct OPDMarkAppView: View {
     @ObservedObject var runner: BenchmarkRunner
     @State private var selectedMode: BenchmarkMode = .standard
@@ -13,6 +32,9 @@ public struct OPDMarkAppView: View {
     @State private var baselineReport: OPDMarkReport? = nil
     @State private var comparison: ReportComparison? = nil
     @State private var statusBanner: String? = nil
+    @State private var baselinePath: String? = nil
+    @State private var baselineIssue: String? = nil
+    @State private var exportIssue: String? = nil
 
     let autoRun: Bool
     let autoMode: BenchmarkMode
@@ -39,6 +61,19 @@ public struct OPDMarkAppView: View {
     public var body: some View {
         VStack(spacing: 0) {
             headerBar
+            if baselineIssue != nil || exportIssue != nil || statusBanner != nil {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let issue = baselineIssue { Text(issue).foregroundColor(.red) }
+                    if let issue = exportIssue { Text(issue).foregroundColor(.red) }
+                    if let banner = statusBanner {
+                        Text(banner).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                    }
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 20)
+                .padding(.bottom, 6)
+            }
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -60,9 +95,8 @@ public struct OPDMarkAppView: View {
         .frame(minWidth: 960, minHeight: 680)
         .onAppear {
             selectedMode = autoMode
-            if let bp = autoBaselinePath, let data = try? Data(contentsOf: URL(fileURLWithPath: bp)),
-               let base = try? BenchmarkRunner.decodeReportJSON(data) {
-                baselineReport = base
+            if let bp = autoBaselinePath {
+                loadBaseline(from: URL(fileURLWithPath: bp))
             }
             if autoRun && !runner.isRunning && runner.report == nil {
                 startRun()
@@ -404,11 +438,6 @@ public struct OPDMarkAppView: View {
                     }
                 }
             }
-            if let banner = statusBanner {
-                Text(banner)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-            }
         }
         .padding(14)
         .background(Color(NSColor.controlBackgroundColor))
@@ -441,12 +470,13 @@ public struct OPDMarkAppView: View {
             if let base = baselineReport {
                 comparison = ScoringEngine.compare(current: rep, baseline: base)
             }
-            if let outPath = autoJsonPath, let data = try? BenchmarkRunner.encodeReportJSON(rep) {
-                try? FileManager.default.createDirectory(at: URL(fileURLWithPath: outPath).deletingLastPathComponent(), withIntermediateDirectories: true)
-                try? data.write(to: URL(fileURLWithPath: outPath))
-                statusBanner = "Saved JSON report to \(outPath)"
+            if let outPath = autoJsonPath {
+                saveReport(rep, to: URL(fileURLWithPath: outPath))
             }
             if quitAfterAutoRun {
+                for issue in [baselineIssue, exportIssue].compactMap({ $0 }) {
+                    fputs("OPDMark: \(issue)\n", stderr)
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
                     NSApp.terminate(nil)
                 }
@@ -459,25 +489,58 @@ public struct OPDMarkAppView: View {
         panel.allowedContentTypes = [.json]
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
-        if panel.runModal() == .OK, let url = panel.url,
-           let data = try? Data(contentsOf: url),
-           let base = try? BenchmarkRunner.decodeReportJSON(data) {
+        if panel.runModal() == .OK, let url = panel.url {
+            loadBaseline(from: url)
+        }
+    }
+
+    private func loadBaseline(from url: URL) {
+        do {
+            let base = try BenchmarkRunner.decodeReportJSON(Data(contentsOf: url))
+            baselinePath = url.resolvingSymlinksInPath().path
+            baselineIssue = nil
             baselineReport = base
             if let cur = runner.report {
                 comparison = ScoringEngine.compare(current: cur, baseline: base)
             }
             statusBanner = "Loaded baseline: \(base.system_info.model_identifier) (overall \(String(format: "%.1f", base.summary.overall_score)))"
+        } catch {
+            statusBanner = nil
+            baselineIssue = baselineReport == nil
+                ? "Could not load baseline. Select an OPDMark report in JSON format."
+                : "Could not load baseline. The previous baseline remains active."
         }
     }
 
+    private var saveValidator: OPDMarkSaveValidator {
+        OPDMarkSaveValidator(baseline: baselinePath ?? autoBaselinePath)
+    }
+
     private func exportJsonDialog() {
-        guard let rep = runner.report, let data = try? BenchmarkRunner.encodeReportJSON(rep) else { return }
+        guard let rep = runner.report else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.json]
         panel.nameFieldStringValue = "opdmark-\(rep.system_info.model_identifier)-\(rep.mode.rawValue).json"
-        if panel.runModal() == .OK, let url = panel.url {
-            try? data.write(to: url)
+        let validator = saveValidator
+        panel.delegate = validator
+        let response = withExtendedLifetime(validator) { panel.runModal() }
+        if response == .OK, let url = panel.url {
+            saveReport(rep, to: url)
+        }
+    }
+
+    private func saveReport(_ report: OPDMarkReport, to url: URL) {
+        statusBanner = nil
+        if saveValidator.blocks(url) {
+            exportIssue = OPDMarkSaveValidator.message
+            return
+        }
+        do {
+            try BenchmarkRunner.writeJSON(report, to: url)
+            exportIssue = nil
             statusBanner = "Exported report to \(url.path)"
+        } catch {
+            exportIssue = "Could not save report. Check the destination and try again."
         }
     }
 }

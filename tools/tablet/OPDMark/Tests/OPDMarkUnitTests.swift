@@ -62,6 +62,46 @@ struct OPDMarkUnitTestsMain {
             let saved = try Data(contentsOf: current)
             let expected = try BenchmarkRunner.encodeReportJSON(report)
             expect(saved == expected, "Report export preserves JSON formatting")
+            let sibling = current.deletingLastPathComponent().appendingPathComponent("差异.json")
+            let equivalent = current.deletingLastPathComponent().path + "/./报告.json"
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [current.path], outputs: [equivalent]),
+                   "A comparison output cannot replace its baseline")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [current.path, diff.path], outputs: [current.path]),
+                   "A comparison output cannot replace its current report")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [current.path], outputs: [diff.path, diff.path]),
+                   "A report and a comparison need distinct destinations even before creation")
+            expect(!BenchmarkRunner.reportPathsConflict(inputs: [current.path, current.path], outputs: [sibling.path]),
+                   "Comparing a report with itself may write to a sibling")
+            expect(!BenchmarkRunner.reportPathsConflict(inputs: [current.path], outputs: [sibling.path, diff.path]),
+                   "Distinct sibling and nested destinations are supported")
+            let hard = root.appendingPathComponent("hard.json")
+            let soft = root.appendingPathComponent("soft.json")
+            let folder = root.appendingPathComponent("alias")
+            let broken = root.appendingPathComponent("broken.json")
+            try fm.linkItem(at: current, to: hard)
+            try fm.createSymbolicLink(at: soft, withDestinationURL: current)
+            try fm.createSymbolicLink(at: folder, withDestinationURL: current.deletingLastPathComponent())
+            try fm.createSymbolicLink(at: broken, withDestinationURL: sibling)
+            for alias in [hard, soft, folder.appendingPathComponent(current.lastPathComponent)] {
+                expect(BenchmarkRunner.reportPathsConflict(inputs: [current.path], outputs: [alias.path]),
+                       "A file alias cannot replace an input")
+                expect(BenchmarkRunner.reportPathsConflict(inputs: [alias.path], outputs: [current.path]),
+                       "Reading through an alias protects its destination")
+            }
+            let nested = sibling.appendingPathComponent("child.json")
+            let aliased = folder.appendingPathComponent(sibling.lastPathComponent)
+            let similar = sibling.appendingPathExtension("copy")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [], outputs: [sibling.path, aliased.path]),
+                   "New outputs cannot coincide through a directory link")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [], outputs: [broken.path, sibling.path]),
+                   "A dangling link can create the other output")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [], outputs: [sibling.path, nested.path]),
+                   "The first output cannot contain the second")
+            expect(BenchmarkRunner.reportPathsConflict(inputs: [], outputs: [nested.path, sibling.path]),
+                   "The second output cannot contain the first")
+            expect(!BenchmarkRunner.reportPathsConflict(inputs: [soft.path], outputs: [similar.path, sibling.path]),
+                   "Overlapping file name prefixes need not denote the same file")
+            expect(!fm.fileExists(atPath: sibling.path), "Checking output paths does not create them")
             try BenchmarkRunner.writeJSON(comparison, to: diff)
             let decoded = try JSONDecoder().decode(ReportComparison.self, from: Data(contentsOf: diff))
             expect(decoded == comparison, "Create the comparison directory and preserve all fields")

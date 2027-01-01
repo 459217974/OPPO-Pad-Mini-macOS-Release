@@ -19,6 +19,17 @@ struct CLIOptions {
     var noStageWindow: Bool = false
     var showHelp: Bool = false
 
+    var reportPathsConflict: Bool {
+        if let (current, baseline) = compareOnlyPair {
+            return BenchmarkRunner.reportPathsConflict(inputs: [current, baseline],
+                                                       outputs: [compareJsonOutPath].compactMap { $0 })
+        }
+        guard isCLI else { return false }
+        let comparison = compareBaselinePath == nil ? nil : compareJsonOutPath
+        return BenchmarkRunner.reportPathsConflict(inputs: [compareBaselinePath].compactMap { $0 },
+                                                   outputs: [jsonOutPath, comparison].compactMap { $0 })
+    }
+
     static func parse(_ args: [String]) -> CLIOptions {
         var opt = CLIOptions()
         var i = 1
@@ -273,6 +284,11 @@ struct OPDMarkMain {
         if opts.showHelp {
             printHelp()
             exit(0)
+        }
+
+        if opts.reportPathsConflict {
+            fputs("ERROR: report outputs must be distinct from inputs and each other. Avoid broken links and nested output paths.\n", stderr)
+            exit(1)
         }
 
         if let (curPath, basePath) = opts.compareOnlyPair {
