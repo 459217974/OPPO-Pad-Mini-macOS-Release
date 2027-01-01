@@ -541,9 +541,18 @@ struct StylusContact {
         seenMs = nowMs;
         busyMs = 0u;
         near = true;
+        const bool pressed = p.pressed();
+        // A held pressure gap is not a movement of the tip.
+        if (down && hold.on && !pressed) {
+            waiting = true;
+            if (!liftDue(p, nowMs)) return false;
+            lift(kLossPressure, nowMs, out);
+            return true;
+        }
+        if (pressed && !down) flt.reset();    // a stroke starts at the tip, independent of hover
         StylusSample s;
         smoothStylusSample(flt, raw, s);
-        if (p.pressed()) {
+        if (pressed) {
             if (waiting) bridge(kLossPressure, penAge(nowMs, p.lowMs));
             waiting = false;
             if (!down) begin(p, nowMs);
@@ -552,12 +561,6 @@ struct StylusContact {
         } else {
             s.tipDown = false;
             s.pressure = 0u;
-            if (down && hold.on) {
-                waiting = true;
-                if (!liftDue(p, nowMs)) return false;
-                lift(kLossPressure, nowMs, out);    // where the tip was, not where the pen hovers now
-                return true;
-            }
             if (down) lift(kLossPressure, nowMs, out);
         }
         last = s;

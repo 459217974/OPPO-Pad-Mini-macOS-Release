@@ -201,6 +201,36 @@ static void testCentroidTiltAndFilter() {
     assert(sizeof(desc) > 60 && desc[0] == 0x05 && desc[1] == 0x0d && desc[3] == 0x02);
 }
 
+// Hover and an unreported pressure dip must not displace a stroke.
+static void testStrokeCoordinates() {
+    StylusSample hover{}, tip{}, out{};
+    hover.valid = hover.inRange = tip.valid = tip.inRange = true;
+    hover.x = 16000; hover.y = 9000; hover.tiltX = -40; hover.tiltY = 52;
+    tip.x = 1000; tip.y = 2000; tip.tiltX = 40; tip.tiltY = -12;
+
+    for (bool hold : {false, true}) {
+        StylusContact c{};
+        c.hold.on = hold;
+        PenPressure p{};
+        assert(c.frame(hover, p, 1000, out) && out.inRange && !out.tipDown);
+        p.came(6800, 1008);
+        assert(c.frame(tip, p, 1008, out) && out.tipDown);
+        assert(out.x == tip.x && out.y == tip.y && out.pressure == 6800);
+        assert(out.tiltX == tip.tiltX && out.tiltY == tip.tiltY);
+
+        p.came(0, 1016);
+        assert(c.frame(hover, p, 1016, out) == !hold);
+        p.came(6800, 1024);
+        StylusSample next = tip;
+        next.x += 32; next.y += 16;
+        assert(c.frame(next, p, 1024, out) && out.tipDown);
+        // A held stroke advances by 3/8 of the small step. A new one starts at the tip.
+        assert(out.x == (hold ? 1012 : 1032) && out.y == (hold ? 2006 : 2016));
+        assert(out.tiltX == tip.tiltX && out.tiltY == tip.tiltY);
+        assert(c.n.downs == (hold ? 1u : 2u));
+    }
+}
+
 static void testBlePressureScaling() {
     // Issue #20: actual Pro samples above 4095 must retain distinct pressure values.
     assert(opdPenScalePressure(0, true) == 0);
@@ -633,6 +663,7 @@ int main() {
     testIsqrt();
     testFrameLayoutsMatchLiveCaptures();
     testCentroidTiltAndFilter();
+    testStrokeCoordinates();
     testHoldOffIsThePlainRule();
     testLostPositionIsTime();
     testPressedPenKeepsItsLine();
