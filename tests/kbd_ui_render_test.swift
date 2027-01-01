@@ -107,6 +107,11 @@ final class MockKeyboardDelegate: OPDKeyboardViewDelegate {
     func keyboardViewDidRequestDictation() {}
     func keyboardViewDidRequestPinchMorph(shrink: Bool) {}
     func keyboardViewDidBulkDelete() { bulkDeleteCount += 1 }
+    var fieldRevision = 0
+    func currentFieldCheck() -> () -> Bool {
+        let revision = fieldRevision
+        return { [weak self] in self?.fieldRevision == revision }
+    }
     func keyboardViewDidTypeUnicodeText(_ text: String) { typedUnicode.append(text) }
     func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, frameInScreen: NSRect) {
         variantsShown += 1
@@ -901,6 +906,30 @@ func runToolbarOrderSuite() {
     view.sendComboTap(mods: cmd, usage: OPDHidKey.z) { true }
     view.injectSyntheticTouchUp(id: 2)
     expect("cursor drag must not type a space", ["\(cmd):\(OPDHidKey.z)"])
+
+    // The portrait address row and the toolbar both type an ASCII slash in the current field.
+    view.spaceCursorEnabled = false
+    view.slideToChangeKeyEnabled = false
+    view.inputContextKind = .url
+    guard let slash = view.cells.first(where: { $0.spec.id == "url_sl" }) else { fatalError("no URL slash") }
+    func tapSlash() {
+        view.injectSyntheticTouchDown(id: 3, point: NSPoint(x: slash.frame.midX, y: slash.frame.midY))
+        view.injectSyntheticTouchUp(id: 3)
+    }
+    mock.typedUnicode.removeAll()
+    view.sendFieldAction(.pasteAndGo) { true }
+    tapSlash()
+    check(mock.typedUnicode.isEmpty, "URL slash overtook Paste and Go")
+    drainRunLoop { mock.typedUnicode == ["/"] }
+    check(mock.typedUnicode == ["/"], "URL slash missing or duplicated")
+    expect("Paste and Go before slash", ["\(cmd):\(OPDHidKey.v)", "0:\(OPDHidKey.enter)"])
+
+    view.sendActionTap(mods: 0, usage: OPDHidKey.n)
+    tapSlash()
+    mock.fieldRevision += 1
+    view.sendActionTap(mods: 0, usage: OPDHidKey.n)
+    expect("focus changed before URL slash", [n, n])
+    check(mock.typedUnicode == ["/"], "URL slash reached a different field")
     print("PASS: toolbar order")
 }
 
@@ -1268,8 +1297,68 @@ func runTouchEventSuite() {
     event(.moved, [selecting, space]); wait(0.02)
     check(bridge.isIdle, "the selecting finger pressed a key after a reset: \(bridge.down)")
     event(.ended, [selecting, space])
-    keyView.spaceCursorEnabled = false
     expectIdle("reset while selecting", [])
+
+    // Lifting Space ends the selection. The fingers still down must never type over it.
+    enum Lift { case spaceFirst, extraFinger, lateSelection, bothLate }
+    for lift in [Lift.spaceFirst, .extraFinger, .lateSelection, .bothLate] {
+        let more = lift == .extraFinger
+        let space = finger(8, "space"), n = finger(9, "n"), other = finger(10, "bs")
+        event(.began, [space])
+        drainRunLoop(timeout: 1) { keyView.cursorTrackpadActive }
+        check(keyView.cursorTrackpadActive, "hold Space for the cursor")
+        wait(0.08)
+        space.fakeLocation.x += 11
+        event(.moved, [space])
+        wait(0.08)
+        _ = bridge.takePresses()
+        event(.began, [n], resting: [space])
+        if more { event(.began, [other], resting: [space, n]) }
+        let selecting = more ? [n, other] : [n]
+        space.fakeLocation.x += 11
+        event(.moved, [space], resting: selecting)
+        wait(0.08)
+        let selection = bridge.takePresses()
+        check(!selection.isEmpty && selection.allSatisfy { $0 == "\(OPDHidMod.shift):\(OPDHidKey.rightArrow)" },
+              "drag selects text: \(selection)")
+        if lift != .bothLate { event(.ended, [space], resting: selecting) }
+        if lift == .lateSelection || lift == .bothLate {
+            bridge.isTouchScreenTouched = false
+            keyView.noteTouchScreenEdge(isDown: false)
+            wait(0.15)
+            check(!keyView.cursorTrackpadActive, "last hardware lift ends the cursor gesture")
+        }
+        if lift == .bothLate { event(.ended, [space], resting: selecting) }
+        if more { event(.moved, selecting) }
+        event(.ended, selecting)
+        expectIdle("end selection (\(lift))", [])
+        event(.began, [n]); event(.ended, [n])
+        expectIdle("typing after selecting", ["0:\(OPDHidKey.n)"])
+    }
+    keyView.spaceCursorEnabled = false
+    // AppKit can deliver the final position in the lift without an intervening move.
+    keyView.longPressVariantsEnabled = true
+    for (layer, key, symbol, cancelled) in [(OPDKeyboardLayer.letters, "e", "é", false),
+                                             (.numbers, "num_dot", "…", false),
+                                             (.letters, "e", "é", true)] {
+        keyView.isChineseActive = layer == .numbers
+        keyView.currentLayer = layer
+        keyView.rebuildLayout()
+        mock.typedUnicode.removeAll()
+        let touch = finger(11, key)
+        let shown = mock.variantsShown
+        event(.began, [touch])
+        drainRunLoop(timeout: 1) { mock.variantsShown > shown }
+        guard mock.variantsShown > shown, let slot = mock.choices.firstIndex(where: { $0.display == symbol }) else {
+            fatalError("missing choice \(symbol)")
+        }
+        check(slot != mock.choiceIndex, "the test requires a different release position")
+        touch.fakeLocation.x = mock.variantFrame.minX + OPDVariantMenu.inset + (CGFloat(slot) + 0.5) * OPDVariantMenu.cellWidth
+        event(cancelled ? .cancelled : .ended, [touch])
+        expectIdle("release over \(symbol)", [])
+        check(mock.typedUnicode == (cancelled ? [] : [symbol]), "choice at lift for \(symbol), cancelled=\(cancelled)")
+    }
+    keyView.longPressVariantsEnabled = false
     print("PASS: kbd touch events (overlap, cancel, lost end, fingers left over from a reset)")
 }
 

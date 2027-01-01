@@ -2385,7 +2385,7 @@ final class OPDKeyboardController: ObservableObject, OPDKeyboardViewDelegate, OP
 
     // MARK: - OPDTopBarDelegate
 
-    private func currentFieldCheck() -> () -> Bool {
+    func currentFieldCheck() -> () -> Bool {
         let revision = focusMonitor?.fieldActionRevision
         let app = NSWorkspace.shared.frontmostApplication?.processIdentifier
         return { [weak self] in

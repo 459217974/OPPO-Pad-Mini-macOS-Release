@@ -35,6 +35,7 @@ protocol OPDKeyboardViewDelegate: AnyObject {
     func keyboardViewDidRequestDictation()
     func keyboardViewDidRequestPinchMorph(shrink: Bool)
     func keyboardViewDidBulkDelete()
+    func currentFieldCheck() -> () -> Bool
     func keyboardViewDidTypeUnicodeText(_ text: String)
     func keyboardViewDidShowVariants(_ variants: [OPDKeyVariant], selectedIndex: Int, frameInScreen: NSRect)
     func keyboardViewDidHideVariants()
@@ -408,8 +409,8 @@ final class OPDMultiTouchKeyView: NSView {
 
     // 2D Cursor Trackpad state
     private(set) var cursorTrackpadActive: Bool = false
-    private var cursorSelectingText: Bool = false
-    private var cursorSelectFingerID: TouchContactID?
+    private var cursorSelectionFingers: Set<TouchContactID> = []
+    private var cursorSelectingText: Bool { !cursorSelectionFingers.isEmpty }
     private var cursorLastDir: UInt8 = 0
     private var cursorStepsEmitted: Int = 0
 
@@ -461,7 +462,7 @@ final class OPDMultiTouchKeyView: NSView {
     private var heartbeatTimer: Timer?
     private var lastReportTime: CFTimeInterval = 0
 
-    /// Fingers that were on the glass when the input state was reset. They type nothing until they lift.
+    /// A reset or the end of a selection can leave fingers on the glass. They type nothing until they lift.
     private var ignoredUntilLift: Set<TouchContactID> = []
     private var liftCheckWork: DispatchWorkItem?
     /// False while the panel is hidden or fading out.
@@ -585,7 +586,6 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         ignoredUntilLift.formUnion(contacts.keys.filter { $0 != mouseID })
-        if let selecting = cursorSelectFingerID, selecting != mouseID { ignoredUntilLift.insert(selecting) }
         contacts.removeAll()
         stateMachine.reset()
         visualHoldUntil.removeAll()
@@ -603,8 +603,7 @@ final class OPDMultiTouchKeyView: NSView {
         liftCheckWork = nil
         stopHeartbeat()
         cursorTrackpadActive = false
-        cursorSelectingText = false
-        cursorSelectFingerID = nil
+        endCursorSelection()
         cursorLastDir = 0
         cursorStepsEmitted = 0
         isDraggingGrabber = false
@@ -752,6 +751,7 @@ final class OPDMultiTouchKeyView: NSView {
                 handleContactUp(id: sid, cancelled: false)
             }
             ignoredUntilLift.formIntersection(liveTouching)
+            cursorSelectionFingers.formIntersection(liveTouching)
         }
 
         if !recentlyEndedDirectIDs.isEmpty {
@@ -764,7 +764,7 @@ final class OPDMultiTouchKeyView: NSView {
             for lt in event.touches(matching: .touching, in: self) {
                 guard lt.phase != .began && lt.phase != .ended && lt.phase != .cancelled else { continue }
                 let ltid = TouchContactID(touch: lt)
-                if contacts[ltid] == nil && cursorSelectFingerID != ltid && recentlyEndedDirectIDs[ltid] == nil && !ignoredUntilLift.contains(ltid) {
+                if contacts[ltid] == nil && !cursorSelectionFingers.contains(ltid) && recentlyEndedDirectIDs[ltid] == nil && !ignoredUntilLift.contains(ltid) {
                     let lpt = lt.location(in: self)
                     if !(isCompactFloating && grabberRect.contains(lpt)) {
                         handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
@@ -802,7 +802,7 @@ final class OPDMultiTouchKeyView: NSView {
                     continue
                 }
                 // AppKit can coalesce .began into .moved during rapid 25 ms 2-thumb rollover
-                if contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
+                if contacts[tid] == nil && !cursorSelectionFingers.contains(tid) && recentlyEndedDirectIDs[tid] == nil {
                     handleContactDown(id: tid, at: pt, source: "directGR-move-began")
                 }
                 handleContactMove(id: tid, to: pt)
@@ -813,11 +813,11 @@ final class OPDMultiTouchKeyView: NSView {
                     continue
                 }
                 // Recover a very fast tap whose .began + .ended were coalesced into one NSEvent
-                if phase == .ended && contacts[tid] == nil && cursorSelectFingerID != tid && recentlyEndedDirectIDs[tid] == nil {
+                if phase == .ended && contacts[tid] == nil && !cursorSelectionFingers.contains(tid) && recentlyEndedDirectIDs[tid] == nil {
                     handleContactDown(id: tid, at: pt, source: "directGR-end-began")
                 }
                 recentlyEndedDirectIDs[tid] = now
-                handleContactUp(id: tid, cancelled: phase == .cancelled)
+                handleContactUp(id: tid, cancelled: phase == .cancelled, at: pt)
             default:
                 break
             }
@@ -858,7 +858,7 @@ final class OPDMultiTouchKeyView: NSView {
         }
         let mouseID = TouchContactID(mouseToken: mouseContactToken)
         if contacts[mouseID] == nil { return }
-        handleContactUp(id: mouseID, cancelled: false)
+        handleContactUp(id: mouseID, cancelled: false, at: convert(event.locationInWindow, from: nil))
     }
 
     /// Key identities of a password never reach the log file.
@@ -876,8 +876,7 @@ final class OPDMultiTouchKeyView: NSView {
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
         if cursorTrackpadActive && cursorStepsEmitted == 0 { leaveCursorTrackpadMode() }
         if cursorTrackpadActive {
-            cursorSelectingText = true
-            cursorSelectFingerID = id
+            cursorSelectionFingers.insert(id)
             soundEngine.play(.modifier)
             syncOverlayLayers()
             return
@@ -1084,8 +1083,10 @@ final class OPDMultiTouchKeyView: NSView {
 
         case .literalText(let str):
             contacts[id] = contact
-            delegate?.keyboardViewDidTypeUnicodeText(str)
-            stateMachine.appendContext(str)
+            if let delegate {
+                sendLiteral(str, isCurrent: delegate.currentFieldCheck())
+                stateMachine.appendContext(str)
+            }
 
         case .combo(let mods, let usage, _, _):
             contacts[id] = contact
@@ -1166,8 +1167,7 @@ final class OPDMultiTouchKeyView: NSView {
 
         // 3. Long-press variants scrub
         if let menu = c.variantMenu {
-            let key = screenRect(forLocal: c.cellFrame)
-            let idx = menu.index(at: key.minX + pt.x - c.cellFrame.minX)
+            let idx = menu.index(at: screenPoint(forLocal: pt).x)
             let changed = idx != c.variantIndex
             c.variantIndex = idx
             contacts[id] = c
@@ -1270,11 +1270,9 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
-    private func handleContactUp(id: TouchContactID, cancelled: Bool) {
+    private func handleContactUp(id: TouchContactID, cancelled: Bool, at point: NSPoint? = nil) {
         releaseKeysAfterStall()
-        if cursorSelectFingerID == id {
-            cursorSelectFingerID = nil
-            cursorSelectingText = false
+        if cursorSelectionFingers.remove(id) != nil {
             syncOverlayLayers()
             return
         }
@@ -1301,8 +1299,7 @@ final class OPDMultiTouchKeyView: NSView {
         if c.isCursorDrag {
             stateMachine.handleTouchCancel(touchID: c.numericID)
             cursorTrackpadActive = false
-            cursorSelectingText = false
-            cursorSelectFingerID = nil
+            endCursorSelection()
             cursorLastDir = 0
             cursorStepsEmitted = 0
             keyOutputs.removeAll { $0.isCursorStep }
@@ -1315,7 +1312,9 @@ final class OPDMultiTouchKeyView: NSView {
             delegate?.keyboardViewDidHideVariants()
             stateMachine.handleTouchCancel(touchID: c.numericID)
             if !cancelled {
-                let chosen = menu.choices[c.variantIndex]
+                // A lift can supply the last position. An inferred lift keeps the highlighted choice.
+                let slot = point.map { menu.index(at: screenPoint(forLocal: $0).x) } ?? c.variantIndex
+                let chosen = menu.choices[slot]
                 consumeOneShotModifiersAfterKey(matching: OPDHidMod.shift)
                 if let uni = chosen.unicodeText, chosen.usage == 0 {
                     delegate?.keyboardViewDidTypeUnicodeText(uni)
@@ -1467,6 +1466,12 @@ final class OPDMultiTouchKeyView: NSView {
                 }
             }
         }
+    }
+
+    private func endCursorSelection() {
+        // A later move or lift here is part of the selection, not a tap with a missing start.
+        ignoredUntilLift.formUnion(cursorSelectionFingers)
+        cursorSelectionFingers.removeAll()
     }
 
     private func enterCursorTrackpadMode(id: TouchContactID) {
@@ -1747,6 +1752,8 @@ final class OPDMultiTouchKeyView: NSView {
                 self.recentlyEndedDirectIDs[id] = now
                 self.handleContactUp(id: id, cancelled: false)
             }
+            // AppKit may still deliver the final move or lift after the hardware reports no fingers.
+            for id in self.ignoredUntilLift { self.recentlyEndedDirectIDs[id] = now }
             self.ignoredUntilLift.removeAll()
         }
         liftCheckWork = work
