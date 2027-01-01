@@ -1121,6 +1121,63 @@ func runManyFingersSuite() {
         expectIdle("queued \(key) in another field", ["\(cmd):\(OPDHidKey.v)", "0:\(n)"])
     }
 
+    // A shortcut belongs to the field where it was entered, even while Paste and Go is pending.
+    for gesture in ["held", "one-shot", "slide"] {
+        for switchFirst in [false, true] {
+            keyView.sendFieldAction(.pasteAndGo, isCurrent: mock.currentFieldCheck())
+            if switchFirst { mock.fieldRevision += 1 }
+            down("cmd_l", 1)
+            switch gesture {
+            case "held":
+                down("a", 2); up(2); up(1)
+            case "one-shot":
+                up(1); down("a", 2); up(2)
+            default:
+                keyView.injectSyntheticTouchMove(id: 1, point: center("a")); up(1)
+            }
+            if !switchFirst { mock.fieldRevision += 1 }
+            down("n", 3); up(3)
+            var expected = ["\(cmd):\(OPDHidKey.v)"]
+            if switchFirst { expected.append("\(cmd):\(a)") }
+            expected.append("0:\(n)")
+            drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= expected.count }
+            expectIdle("queued shortcut \(gesture), switch first \(switchFirst)", expected)
+            keyView.resetAllInputState(sendClear: true)
+        }
+    }
+
+    // Selecting a slide target binds only the slide. A second finger can still use the held modifier.
+    for key in ["cmd_l", "lshift"] {
+        let mod = key == "cmd_l" ? cmd : shift
+        for retry in ["lift", "retarget", "leave", "second finger", "new slide"] {
+            down(key, 1)
+            if retry != "new slide" { keyView.injectSyntheticTouchMove(id: 1, point: center("a")) }
+            mock.fieldRevision += 1
+            var expected = [String]()
+            switch retry {
+            case "retarget":
+                keyView.injectSyntheticTouchMove(id: 1, point: center(key))
+                keyView.injectSyntheticTouchMove(id: 1, point: center("c"))
+            case "leave":
+                keyView.injectSyntheticTouchMove(id: 1, point: center(key))
+            case "second finger":
+                keyView.injectSyntheticTouchMove(id: 1, point: center("a"))
+                down("c", 2); up(2)
+                expected.append("\(mod):\(c)")
+            case "new slide":
+                keyView.injectSyntheticTouchMove(id: 1, point: center("a"))
+                expected.append("\(mod):\(a)")
+            default: break
+            }
+            up(1)
+            down("n", 3); up(3)
+            expected.append("0:\(n)")
+            drainRunLoop { bridge.isIdle && bridge.releaseTimes.count >= expected.count }
+            expectIdle("\(key) slide across fields, \(retry)", expected)
+            keyView.resetAllInputState(sendClear: true)
+        }
+    }
+
     // A finger can outlast its queued press. Its lift cannot release the next contact.
     keyView.sendActionTap(mods: 0, usage: n, holdSec: 0.02)
     down("a", 1)

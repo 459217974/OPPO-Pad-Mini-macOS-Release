@@ -382,6 +382,7 @@ final class OPDMultiTouchKeyView: NSView {
         var heldModBit: UInt8
         var usedModifierAsChord: Bool
         var chordSlideTargetID: String?
+        var chordSlideIsCurrent: (() -> Bool)?
         var isPreviewingFlick: Bool
         var didFlick: Bool
         var isCursorDrag: Bool
@@ -1057,7 +1058,9 @@ final class OPDMultiTouchKeyView: NSView {
             if nonShiftMods != 0 {
                 // Physical/sticky shortcut chord (e.g. Cmd+C)
                 contacts[id] = contact
-                pressKey(touch: numID, usage: usage, mods: modifierTracker.stickyMask() | (primaryShift ? OPDHidMod.shift : 0))
+                pressKey(touch: numID, usage: usage,
+                         mods: modifierTracker.stickyMask() | (primaryShift ? OPDHidMod.shift : 0),
+                         isCurrent: queuedFieldCheck())
                 consumeOneShotModifiersAfterKey()
                 lastCharCommitTime = now
             } else {
@@ -1258,6 +1261,8 @@ final class OPDMultiTouchKeyView: NSView {
             let prevTarget = c.chordSlideTargetID
             if let hovered = cellAt(pt), hovered.spec.id != c.keyID,
                case .character = hovered.spec.role {
+                // Keep the first target's field even if the finger leaves the letter and returns.
+                if c.chordSlideIsCurrent == nil { c.chordSlideIsCurrent = delegate?.currentFieldCheck() }
                 c.chordSlideTargetID = hovered.spec.id
             } else {
                 c.chordSlideTargetID = nil
@@ -1377,7 +1382,8 @@ final class OPDMultiTouchKeyView: NSView {
 
     private func handleContactUp(id: TouchContactID, cancelled: Bool, at point: NSPoint? = nil) {
         releaseKeysAfterStall()
-        let cancelled = cancelled || contacts[id]?.fieldIsCurrent?() == false
+        let cancelled = cancelled || contacts[id]?.fieldIsCurrent?() == false ||
+            contacts[id]?.chordSlideIsCurrent?() == false
         if cursorSelectionFingers.remove(id) != nil {
             syncOverlayLayers()
             return
@@ -1469,7 +1475,7 @@ final class OPDMultiTouchKeyView: NSView {
                    case .character(let usage, let primaryShift, _, _, _, _, _, _) = targetCell.spec.role {
                     // Chord Slide completed! (e.g. Cmd -> C)
                     let mods = bit | modifierTracker.stickyMask() | (primaryShift ? OPDHidMod.shift : 0)
-                    enqueueQuickTap(mods: mods, usage: usage)
+                    enqueueQuickTap(mods: mods, usage: usage, isCurrent: c.chordSlideIsCurrent)
                     modifierTracker.setState(.off, for: bit)
                     modifierTracker.consumeOneShots()
                 } else if !c.usedModifierAsChord {
@@ -1514,13 +1520,17 @@ final class OPDMultiTouchKeyView: NSView {
         }
     }
 
+    /// An earlier output can hold a key or shortcut in the queue while focus changes.
+    private func queuedFieldCheck() -> (() -> Bool)? {
+        keyOutputWaiting ? delegate?.currentFieldCheck() : nil
+    }
+
     private func dispatchEngineActions(_ actions: [OPDEngineAction], now: CFTimeInterval) {
         guard !actions.isEmpty else { return }
         var holder: Int?
         /// `sticky` leaves out the modifiers under a finger; a held key gets those from the composer.
         func type(usage: UInt8, sticky: UInt8, all: UInt8, takesShiftFinger: Bool = true) {
-            // A field can change while an earlier output still holds the queue.
-            let check = keyOutputWaiting ? delegate?.currentFieldCheck() : nil
+            let check = queuedFieldCheck()
             if let touch = holder {
                 pressKey(touch: touch, usage: usage, mods: sticky, takesShiftFinger: takesShiftFinger, isCurrent: check)
                 holder = nil
