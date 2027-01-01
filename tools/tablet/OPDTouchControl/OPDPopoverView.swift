@@ -209,6 +209,7 @@ final class OPDTelemetryStore: ObservableObject {
     private static let chargeLimitPctKey = "OPDChargeLimitPct"
     /// The percentage slider is being dragged; samples leave `chargeLimitPct` alone.
     var chargeLimitEditing = false
+    private var chargeLimitWrites = OPDChargeLimitWrites()
     private var popoverVisible = false
     private var mainWindowVisible = false
     private var mainWindowOverviewActive = true
@@ -249,8 +250,9 @@ final class OPDTelemetryStore: ObservableObject {
                         self.chargeLimitOn = s.chgLimitOn
                         changed = true
                     }
-                    let pct = opdChargeLimitPct(shown: self.chargeLimitPct, kernelOn: s.chgLimitOn, kernelPct: Int(s.chgLimitPct))
-                    if self.chargeLimitPct != pct && !self.chargeLimitEditing {
+                    let pct = self.chargeLimitWrites.percentage(shown: self.chargeLimitPct, kernelOn: s.chgLimitOn,
+                                                                kernelPct: Int(s.chgLimitPct), editing: self.chargeLimitEditing)
+                    if self.chargeLimitPct != pct {
                         self.chargeLimitPct = pct
                         changed = true
                     }
@@ -287,12 +289,10 @@ final class OPDTelemetryStore: ObservableObject {
 
     func refreshSwitchesFromKernel() {
         let cl = Int(bridge.readChargeLimit())
-        if cl >= 60 && cl <= 95 {
-            chargeLimitOn = true
-            if !chargeLimitEditing { chargeLimitPct = cl }
-        } else {
-            chargeLimitOn = false
-        }
+        chargeLimitOn = opdChargeLimitRange.contains(cl)
+        let pct = chargeLimitWrites.percentage(shown: chargeLimitPct, kernelOn: chargeLimitOn,
+                                               kernelPct: cl, editing: chargeLimitEditing)
+        if chargeLimitPct != pct { chargeLimitPct = pct }
         hallEnable = bridge.readHallEnable()
         let optional: [OPDKernelSwitch: Bool] = [
             .wifiAutoRejoin: opdKernelSwitchState(bridge.readWifiAutoRejoin()),
@@ -435,6 +435,7 @@ final class OPDTelemetryStore: ObservableObject {
         value: Any,
         directWrite: @escaping (OPDTelemetryBridge) -> Bool = { _ in false }
     ) {
+        if sw == .chargeLimit { chargeLimitWrites.begin() }
         kernelSwitchNotes[sw] = nil
         nonisolated(unsafe) let bridge = self.bridge
         let request: [String: Any] = ["cmd": "set_power_prefs", sw.rawValue: value]
@@ -451,6 +452,7 @@ final class OPDTelemetryStore: ObservableObject {
             }
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                if sw == .chargeLimit { self.chargeLimitWrites.finish() }
                 self.kernelSwitchNotes[sw] = note
                 self.refreshSwitchesFromKernel()
                 self.onControlSwitchesChanged?()

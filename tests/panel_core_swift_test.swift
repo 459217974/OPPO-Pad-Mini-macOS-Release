@@ -112,9 +112,23 @@ struct PanelCoreSwiftTest {
     }
 
     static func testChargeLimitPct() {
-        check(opdChargeLimitPct(shown: 90, kernelOn: false, kernelPct: 80) == 90, "limit off keeps the user's 90 %")
-        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 70) == 70, "limit on follows the kernel")
-        check(opdChargeLimitPct(shown: 80, kernelOn: true, kernelPct: 0) == 80, "out-of-range kernel value ignored")
+        var writes = OPDChargeLimitWrites()
+        func read(_ shown: Int, _ reported: Int, on: Bool = true, editing: Bool = false) -> Int {
+            writes.percentage(shown: shown, kernelOn: on, kernelPct: reported, editing: editing)
+        }
+        check(read(90, 80, on: false) == 90, "limit off keeps the user's 90 %")
+        check(read(80, 70) == 70, "limit on follows the kernel")
+        check(read(80, 0) == 80, "out-of-range kernel value ignored")
+        check(read(95, 80, editing: true) == 95, "a drag owns the slider")
+        writes.begin()
+        let savedOnDisable = read(95, 80)
+        check(savedOnDisable == 95, "turning the limit off after a drag saves the released value")
+        writes.begin()
+        writes.finish()
+        check(read(savedOnDisable, 80) == 95, "an earlier completion cannot release the newer selection")
+        writes.finish()
+        check(read(savedOnDisable, 80, on: false) == 95, "an off reading keeps the selection")
+        check(read(savedOnDisable, 65) == 65, "a settled reading can reflect an external change or a failed write")
     }
 
     static func testOrientationHUD() {

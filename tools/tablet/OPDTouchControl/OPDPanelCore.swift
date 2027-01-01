@@ -60,10 +60,19 @@ func opdPlanKernelSwitch(ok: Bool, error: String?, rootOnly: Bool = false) -> OP
 
 let opdChargeLimitRange = 60...95
 
-/// The kernel reports 80 % whenever the limit is off, so the percentage the user picked is only taken from it while
-/// the limit is on.
-func opdChargeLimitPct(shown: Int, kernelOn: Bool, kernelPct: Int) -> Int {
-    kernelOn && opdChargeLimitRange.contains(kernelPct) ? kernelPct : shown
+/// A slider release queues a write. Until all writes return, an older reading
+/// could replace the percentage saved by the next toggle.
+struct OPDChargeLimitWrites {
+    private var pending = 0
+
+    mutating func begin() { pending += 1 }
+    mutating func finish() { pending -= 1 }
+
+    func percentage(shown: Int, kernelOn: Bool, kernelPct: Int, editing: Bool) -> Int {
+        // The kernel reports 80 % while the limit is off.
+        guard !editing, pending == 0, kernelOn, opdChargeLimitRange.contains(kernelPct) else { return shown }
+        return kernelPct
+    }
 }
 
 /// Whether a 0/1 switch is on, nil when the running kernel does not have it (-1). The automatic refresh rate also has 2,
