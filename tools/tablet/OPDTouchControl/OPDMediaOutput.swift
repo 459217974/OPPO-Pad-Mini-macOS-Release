@@ -166,7 +166,7 @@ final class OPDOutputStore: ObservableObject {
     }
 
     // Allow at most one pending snapshot during output changes.
-    private func readSnapshot() {
+    private func readSnapshot(retryAfterTimeout: Bool = true) {
         guard !reading else { again = true; return }
         reading = true
         serial &+= 1
@@ -180,8 +180,13 @@ final class OPDOutputStore: ObservableObject {
                 if self.again {
                     self.again = false
                     self.readSnapshot()
-                } else if self.session == active, self.kind == .checking {
-                    self.kind = value
+                } else if self.session == active {
+                    if self.kind == .checking {
+                        self.kind = value
+                    } else if self.observing, retryAfterTimeout, value != .unavailable {
+                        // A late success can be stale. Read once more while the page is visible.
+                        self.readSnapshot(retryAfterTimeout: false)
+                    }
                 }
             }
         }

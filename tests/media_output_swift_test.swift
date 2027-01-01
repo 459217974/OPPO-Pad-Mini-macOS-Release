@@ -60,6 +60,7 @@ struct MediaOutputTest {
 private final class OutputFixture: @unchecked Sendable {
     private let lock = NSLock()
     private var route: OPDOutputKind = .builtIn
+    private var reads = 0
     private var changes: [Bool] = []
     private var rejectNextAdd: Bool
 
@@ -67,7 +68,13 @@ private final class OutputFixture: @unchecked Sendable {
 
     var history: [Bool] { lock.withLock { changes } }
     func select(_ next: OPDOutputKind) { lock.withLock { route = next } }
-    func read() -> OPDOutputKind { lock.withLock { route } }
+    var readCount: Int { lock.withLock { reads } }
+    func read() -> OPDOutputKind {
+        lock.withLock {
+            reads += 1
+            return route
+        }
+    }
 
     func register(_ add: Bool) -> OSStatus {
         lock.withLock {
@@ -83,8 +90,8 @@ private final class OutputFixture: @unchecked Sendable {
 
 extension MediaOutputTest {
     @MainActor static func checkMonitoring() async {
-        func waitFor(_ condition: () -> Bool) async {
-            for _ in 0..<200 {
+        func waitFor(_ attempts: Int = 200, _ condition: () -> Bool) async {
+            for _ in 0..<attempts {
                 if condition() { return }
                 try? await Task.sleep(nanoseconds: 5_000_000)
             }
@@ -135,6 +142,53 @@ extension MediaOutputTest {
             peer.setMonitoring(false)
             page.setMonitoring(false)
             await waitFor { transient.history == [true, true, false] }
+        }
+
+        // A late USB result must neither replace a newer route nor keep retrying.
+        enum Recovery { case switched, stalledAgain, reopened }
+        for action in [Recovery.switched, .stalledAgain, .reopened] {
+            let stalled = OutputFixture()
+            let source = OPDOutputListener { add, _ in stalled.register(add) }
+            let started = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+            let visible = OPDOutputStore(listener: source, snapshot: {
+                let route = stalled.read()
+                if route == .usb {
+                    started.signal()
+                    precondition(resume.wait(timeout: .now() + 5) == .success)
+                }
+                return route
+            })
+            visible.setMonitoring(true)
+            await waitFor { visible.kind == .builtIn }
+            stalled.select(.usb)
+            source.notify()
+            await waitFor { started.wait(timeout: .now()) == .success }
+            await waitFor(500) { visible.kind == .unavailable }
+            if action == .switched { stalled.select(.bluetooth) }
+            resume.signal()
+
+            if action != .switched {
+                await waitFor { started.wait(timeout: .now()) == .success }
+                if action == .reopened {
+                    visible.setMonitoring(false)
+                    visible.setMonitoring(true)
+                    await waitFor { stalled.history == [true, false, true] }
+                } else {
+                    await waitFor(500) { visible.kind == .unavailable }
+                }
+                stalled.select(.bluetooth)
+                resume.signal()
+            }
+            if action == .stalledAgain {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                precondition(visible.kind == .unavailable && stalled.readCount == 3)
+                visible.refresh()
+            }
+            await waitFor { visible.kind == .bluetooth }
+            precondition(stalled.readCount == (action == .switched ? 3 : 4))
+            visible.setMonitoring(false)
+            let registrations = action == .reopened ? [true, false, true, false] : [true, false]
+            await waitFor { stalled.history == registrations }
         }
     }
 }
