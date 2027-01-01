@@ -1774,9 +1774,10 @@ func runShiftSuite() {
         keyView.keyFlickEnabled = true
         tap("layer_l", touch: 20)
         check(keyView.currentLayer == .numbers, "123 must open the number layer")
-        for (i, pair) in zip("1234567890", "!@#$%^&*()").enumerated() {
+        let symbols = chinese ? ["！", "@", "#", "¥", "%", "……", "&", "*", "（", "）"] : "!@#$%^&*()".map(String.init)
+        for (i, pair) in zip("1234567890", symbols).enumerated() {
             let digit = String(pair.0)
-            let symbol = String(pair.1)
+            let symbol = pair.1
             let usage = OPDHidKey.num1 + UInt8(i)
             let point = center(digit)
             mock.callouts.removeAll()
@@ -1809,6 +1810,47 @@ func runShiftSuite() {
               "decimal entry sent \(bridge.sentReports)")
         tap("layer_l", touch: 23)
         keyView.keyFlickEnabled = false
+
+        // The keyboard layout and callouts must agree with the punctuation sent to the IME.
+        func checkPunctuation(_ entries: [(id: String, label: String, usage: UInt8, mods: UInt8)]) {
+            mock.callouts.removeAll()
+            _ = bridge.takePresses()
+            for (index, entry) in entries.enumerated() { tap(entry.id, touch: 30 + index) }
+            settle { bridge.presses.count == entries.count && bridge.isIdle }
+            let expected = entries.map { "\($0.mods):\($0.usage)" }
+            let ids = entries.map { $0.id }
+            check(mock.callouts.map(\.text) == entries.map({ $0.label }), "Punctuation previews for \(ids), chinese=\(chinese)")
+            check(bridge.takePresses() == expected && bridge.isIdle, "Punctuation reports for \(ids)")
+        }
+        let quotes = chinese ? "‘’" : "'"
+        let doubleQuotes = chinese ? "“”" : "\""
+        let currency = chinese ? "¥" : "$"
+        let colon = chinese ? "：" : ":"
+        tap("layer_l", touch: 25)
+        checkPunctuation([
+            ("dollar", currency, OPDHidKey.num4, shift),
+            ("quote", quotes, OPDHidKey.quote, 0),
+            ("dquote", doubleQuotes, OPDHidKey.quote, shift),
+            ("slash", "/", OPDHidKey.slash, 0),
+            ("colon", colon, OPDHidKey.semicolon, shift),
+        ])
+        tap("sym_sw3", touch: 26)
+        checkPunctuation([
+            ("s_dlr", currency, OPDHidKey.num4, shift),
+            ("s_qt", quotes, OPDHidKey.quote, 0),
+            ("s_dqt", doubleQuotes, OPDHidKey.quote, shift),
+            ("s_sl", "/", OPDHidKey.slash, 0),
+            ("s_col", colon, OPDHidKey.semicolon, shift),
+            ("bsl", chinese ? "、" : "\\", OPDHidKey.backslash, 0),
+            ("lbr", chinese ? "「" : "{", OPDHidKey.lBracket, shift),
+            ("rbr", chinese ? "」" : "}", OPDHidKey.rBracket, shift),
+            ("caret", chinese ? "……" : "^", OPDHidKey.num6, shift),
+            ("under", chinese ? "——" : "_", OPDHidKey.minus, shift),
+            ("pipe", chinese ? "｜" : "|", OPDHidKey.backslash, shift),
+            ("tilde", chinese ? "～" : "~", OPDHidKey.grave, shift),
+            ("grave", chinese ? "·" : "`", OPDHidKey.grave, 0),
+        ])
+        tap("layer_l", touch: 27)
     }
 
     keyView.isChineseActive = true

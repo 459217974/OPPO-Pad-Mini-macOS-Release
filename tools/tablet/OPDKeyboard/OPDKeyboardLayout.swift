@@ -499,12 +499,12 @@ enum OPDKeyboardLayoutBuilder {
         let r2: [OPDKeySpec] = r2Lead + [
             flick("a", 0x04, "a", "A", "@", OPDHidKey.num2, true),
             flick("s", 0x16, "s", "S", "#", OPDHidKey.num3, true),
-            flick("d", 0x07, "d", "D", "$", OPDHidKey.num4, true),
+            flick("d", 0x07, "d", "D", isChinese ? "¥" : "$", OPDHidKey.num4, true),
             flick("f", 0x09, "f", "F", "&", OPDHidKey.num7, true),
             flick("g", 0x0A, "g", "G", "*", OPDHidKey.num8, true),
             flick("h", 0x0B, "h", "H", isChinese ? "（" : "(", OPDHidKey.num9, true, [v("(", OPDHidKey.num9, OPDHidMod.shift), v("[", OPDHidKey.lBracket, 0), v("{", OPDHidKey.lBracket, OPDHidMod.shift)]),
             flick("j", 0x0D, "j", "J", isChinese ? "）" : ")", OPDHidKey.num0, true, [v(")", OPDHidKey.num0, OPDHidMod.shift), v("]", OPDHidKey.rBracket, 0), v("}", OPDHidKey.rBracket, OPDHidMod.shift)]),
-            flick("k", 0x0E, "k", "K", "'", OPDHidKey.quote, false),
+            flick("k", 0x0E, "k", "K", isChinese ? "‘" : "'", OPDHidKey.quote, false),
             flick("l", 0x0F, "l", "L", isChinese ? "“" : "\"", OPDHidKey.quote, true),
         ] + [
             returnKey(contextKind: contextKind, compact: compact, weight: compact ? 1.45 : (showSideKeys ? 1.65 : 1.72)),
@@ -521,7 +521,7 @@ enum OPDKeyboardLayoutBuilder {
             flick("x", 0x1B, "x", "X", "-", OPDHidKey.minus, false),
             flick("c", 0x06, "c", "C", "+", OPDHidKey.equal, true),
             flick("v", 0x19, "v", "V", "=", OPDHidKey.equal, false),
-            flick("b", 0x05, "b", "B", isChinese ? "、" : "/", OPDHidKey.slash, false),
+            flick("b", 0x05, "b", "B", "/", OPDHidKey.slash, false),
             flick("n", 0x11, "n", "N", isChinese ? "；" : ";", OPDHidKey.semicolon, false),
             flick("m", 0x10, "m", "M", isChinese ? "：" : ":", OPDHidKey.semicolon, true),
         ]
@@ -558,16 +558,16 @@ enum OPDKeyboardLayoutBuilder {
         let r1: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "tab", role: .tab, style: .function, weight: 1.25, sfSymbol: "arrow.right.to.line"),
         ] : []) + [
-            sym("1", OPDHidKey.num1, false, "1", "!"),
+            sym("1", OPDHidKey.num1, false, "1", isChinese ? "！" : "!"),
             sym("2", OPDHidKey.num2, false, "2", "@"),
             sym("3", OPDHidKey.num3, false, "3", "#"),
-            sym("4", OPDHidKey.num4, false, "4", "$"),
+            sym("4", OPDHidKey.num4, false, "4", isChinese ? "¥" : "$"),
             sym("5", OPDHidKey.num5, false, "5", "%"),
-            sym("6", OPDHidKey.num6, false, "6", "^"),
+            sym("6", OPDHidKey.num6, false, "6", isChinese ? "……" : "^"),
             sym("7", OPDHidKey.num7, false, "7", "&"),
             sym("8", OPDHidKey.num8, false, "8", "*"),
-            sym("9", OPDHidKey.num9, false, "9", "("),
-            sym("0", OPDHidKey.num0, false, "0", ")"),
+            sym("9", OPDHidKey.num9, false, "9", isChinese ? "（" : "("),
+            sym("0", OPDHidKey.num0, false, "0", isChinese ? "）" : ")"),
         ] + [
             OPDKeySpec(id: "bs", role: .backspace, style: .function, weight: compact ? 1.35 : 1.35, sfSymbol: "delete.left"),
         ]
@@ -582,7 +582,7 @@ enum OPDKeyboardLayoutBuilder {
             sym("star",   OPDHidKey.num8,      true,  "*"),
             sym("lparen", OPDHidKey.num9,      true,  isChinese ? "（" : "("),
             sym("rparen", OPDHidKey.num0,      true,  isChinese ? "）" : ")"),
-            sym("quote",  OPDHidKey.quote,     false, "'"),
+            sym("quote",  OPDHidKey.quote,     false, isChinese ? "‘’" : "'", variantLabel: "'"),
             sym("dquote", OPDHidKey.quote,     true,  isChinese ? "“”" : "\""),
         ] + [
             returnKey(contextKind: contextKind, compact: compact, weight: compact ? 1.45 : 1.65),
@@ -594,7 +594,7 @@ enum OPDKeyboardLayoutBuilder {
             sym("minus", OPDHidKey.minus,     false, "-"),
             sym("plus",  OPDHidKey.equal,     true,  "+"),
             sym("eq",    OPDHidKey.equal,     false, "="),
-            sym("slash", OPDHidKey.slash,     false, isChinese ? "、" : "/"),
+            sym("slash", OPDHidKey.slash,     false, "/", variantLabel: isChinese ? "、" : "/"),
             sym("semi",  OPDHidKey.semicolon, false, isChinese ? "；" : ";"),
             sym("colon", OPDHidKey.semicolon, true,  isChinese ? "：" : ":"),
         ]
@@ -623,11 +623,11 @@ enum OPDKeyboardLayoutBuilder {
         ] : []) + [
             sym("lb",    OPDHidKey.lBracket,  false, isChinese ? "【" : "["),
             sym("rb",    OPDHidKey.rBracket,  false, isChinese ? "】" : "]"),
-            sym("lbr",   OPDHidKey.lBracket,  true,  "{"),
-            sym("rbr",   OPDHidKey.rBracket,  true,  "}"),
+            sym("lbr",   OPDHidKey.lBracket,  true,  isChinese ? "「" : "{"),
+            sym("rbr",   OPDHidKey.rBracket,  true,  isChinese ? "」" : "}"),
             sym("hash2", OPDHidKey.num3,      true,  "#"),
             sym("pct2",  OPDHidKey.num5,      true,  "%"),
-            sym("caret", OPDHidKey.num6,      true,  "^"),
+            sym("caret", OPDHidKey.num6,      true,  isChinese ? "……" : "^"),
             sym("star2", OPDHidKey.num8,      true,  "*"),
             sym("plus2", OPDHidKey.equal,     true,  "+"),
             sym("eq2",   OPDHidKey.equal,     false, "="),
@@ -638,13 +638,13 @@ enum OPDKeyboardLayoutBuilder {
         let r2: [OPDKeySpec] = (showSideKeys ? [
             OPDKeySpec(id: "num_sw1", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: 1.55),
         ] : []) + [
-            sym("under", OPDHidKey.minus,     true,  "_"),
-            sym("bsl",   OPDHidKey.backslash, false, "\\"),
-            sym("pipe",  OPDHidKey.backslash, true,  "|"),
-            sym("tilde", OPDHidKey.grave,     true,  "~"),
+            sym("under", OPDHidKey.minus,     true,  isChinese ? "——" : "_"),
+            sym("bsl",   OPDHidKey.backslash, false, isChinese ? "、" : "\\", variantLabel: "\\"),
+            sym("pipe",  OPDHidKey.backslash, true,  isChinese ? "｜" : "|"),
+            sym("tilde", OPDHidKey.grave,     true,  isChinese ? "～" : "~"),
             sym("lt",    OPDHidKey.comma,     true,  isChinese ? "《" : "<"),
             sym("gt",    OPDHidKey.period,    true,  isChinese ? "》" : ">"),
-            sym("grave", OPDHidKey.grave,     false, "`"),
+            sym("grave", OPDHidKey.grave,     false, isChinese ? "·" : "`"),
             sym("dot2",  OPDHidKey.period,    false, isChinese ? "。" : "."),
             sym("cma2",  OPDHidKey.comma,     false, isChinese ? "，" : ","),
         ] + [
@@ -656,15 +656,15 @@ enum OPDKeyboardLayoutBuilder {
             sym("s_bang", OPDHidKey.num1,      true,  isChinese ? "！" : "!"),
             sym("s_qst",  OPDHidKey.slash,     true,  isChinese ? "？" : "?"),
             sym("s_at",   OPDHidKey.num2,      true,  "@"),
-            sym("s_dlr",  OPDHidKey.num4,      true,  "$"),
+            sym("s_dlr",  OPDHidKey.num4,      true,  isChinese ? "¥" : "$", variantLabel: "$"),
             sym("s_amp",  OPDHidKey.num7,      true,  "&"),
-            sym("s_qt",   OPDHidKey.quote,     false, "'"),
-            sym("s_dqt",  OPDHidKey.quote,     true,  "\""),
+            sym("s_qt",   OPDHidKey.quote,     false, isChinese ? "‘’" : "'", variantLabel: "'"),
+            sym("s_dqt",  OPDHidKey.quote,     true,  isChinese ? "“”" : "\"", variantLabel: "\""),
         ]
         if !compact {
             r3 += [
                 sym("s_sl",  OPDHidKey.slash,     false, "/"),
-                sym("s_col", OPDHidKey.semicolon, true,  ":"),
+                sym("s_col", OPDHidKey.semicolon, true,  isChinese ? "：" : ":"),
             ]
         }
         r3.append(OPDKeySpec(id: "num_sw3", role: .layerSwitch(target: .numbers, label: "123"), style: .function, weight: compact ? 1.30 : 1.30))
@@ -797,10 +797,14 @@ enum OPDKeyboardLayoutBuilder {
         _ usage: UInt8,
         _ shift: Bool,
         _ label: String,
-        _ flickLbl: String? = nil
+        _ flickLbl: String? = nil,
+        variantLabel: String? = nil
     ) -> OPDKeySpec {
+        // A localized keycap can share a HID usage with a long-press choice.
+        // Keep explicit Unicode alternatives separate from that primary choice.
+        let primaryLabel = variantLabel ?? label
         let lookup: String
-        switch label {
+        switch primaryLabel {
         case "¥": lookup = "$"
         case "。": lookup = "."
         case "，": lookup = ","
@@ -808,9 +812,9 @@ enum OPDKeyboardLayoutBuilder {
         case "？": lookup = "?"
         case "、": lookup = "/"
         case "“”": lookup = "\""
-        default: lookup = label
+        default: lookup = primaryLabel
         }
-        let primary = v(label, usage, shift ? OPDHidMod.shift : 0)
+        let primary = v(primaryLabel, usage, shift ? OPDHidMod.shift : 0)
         let choices = mergedIPadVariants(for: lookup, explicit: [primary])
         return OPDKeySpec(
             id: id,

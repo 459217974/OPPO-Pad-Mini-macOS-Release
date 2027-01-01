@@ -2285,7 +2285,15 @@ final class OPDMultiTouchKeyView: NSView {
                 drawCenteredText(fl, in: gr.offsetBy(dx: 0, dy: 5), font: bigFont, color: isActiveAccent ? .white : nsColor(pal.accentKeyBg))
             } else {
                 let mainSize: CGFloat = isCompactFloating ? 16.5 : 20
-                let mainFont = NSFont.systemFont(ofSize: mainSize, weight: isPressed ? .medium : .regular)
+                let weight: NSFont.Weight = isPressed ? .medium : .regular
+                var mainFont = NSFont.systemFont(ofSize: mainSize, weight: weight)
+                if isCompactFloating && mainText.count > 1 {
+                    let width = (mainText as NSString).size(withAttributes: [.font: mainFont]).width
+                    let available = max(1, gr.width - 2)
+                    if width > available {
+                        mainFont = .systemFont(ofSize: max(10, floor(mainSize * available / width)), weight: weight)
+                    }
+                }
                 let mainOffsetY: CGFloat = (flickLabel != nil && !isCompactFloating) ? 3.5 : 0
                 drawCenteredText(mainText, in: gr.offsetBy(dx: 0, dy: mainOffsetY), font: mainFont, color: fgColor)
 
