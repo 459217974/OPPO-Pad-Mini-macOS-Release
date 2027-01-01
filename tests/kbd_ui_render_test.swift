@@ -1549,6 +1549,50 @@ func runPanelTouchSuite() {
     expect("late toolbar lift")
     event(.began, [chip]); event(.ended, [chip])
     expect("next toolbar tap", [.clearField])
+    // A finger first seen in the split gap must not type via fast-tap recovery.
+    keys.isSplitLayout = true
+    bar.isSplitLayout = true
+    let y = keys.cells.first { $0.spec.id == "y" }!.frame
+    let gap = NSPoint(x: OPDKeyboardLayoutBuilder.splitCardWidth(keys.bounds.width) + 1, y: y.midY)
+    let inside = NSPoint(x: y.maxX - 2, y: y.midY)
+    let slide = finger(31, y, keys)
+    slide.fakeLocation = gap
+    event(.began, [slide])
+    slide.fakeLocation = inside
+    event(.moved, [slide]); event(.ended, [slide]); event(.ended, [slide])
+    expect("split gap to key, including a duplicate lift")
+    let reuse = finger(31, y, keys)
+    event(.began, [reuse]); event(.ended, [reuse])
+    expect("new press with a gap finger's identity", typed: ["0:\(0x1C)"])
+
+    let lift = finger(32, y, keys), moved = finger(33, y, keys)
+    lift.fakeLocation = gap
+    event(.began, [lift])
+    lift.fakeLocation = inside
+    event(.ended, [lift])
+    moved.fakeLocation = gap
+    event(.moved, [moved])
+    moved.fakeLocation = inside
+    event(.moved, [moved]); event(.cancelled, [moved])
+    expect("split gap with missing move or missing begin")
+    // Once duplicate-lift protection expires, both identities can type without a begin.
+    drainRunLoop(timeout: 0.30) { false }
+    event(.ended, [lift])
+    event(.moved, [moved]); event(.ended, [moved])
+    expect("fast taps after gap lift and cancellation", typed: ["0:\(0x1C)", "0:\(0x1C)"])
+
+    let lost = finger(34, y, keys), next = finger(35, keys.cells.first { $0.spec.id == "n" }!.frame, keys)
+    lost.fakeLocation = gap
+    event(.began, [lost])
+    lost.fakeLocation = inside
+    event(.began, [next], resting: [lost])
+    keys.noteTouchScreenEdge(isDown: false)
+    drainRunLoop(timeout: 0.5) { !keys.hasActiveDirectContacts }
+    expect("only the other finger types before a lost gap lift", typed: ["0:\(OPDHidKey.n)"])
+    drainRunLoop(timeout: 0.30) { false }
+    event(.ended, [lost])
+    expect("fast tap after lost gap lift", typed: ["0:\(0x1C)"])
+
     print("PASS: keyboard and toolbar contacts (overlap, drag, cancellation, reset, lost lift)")
 }
 

@@ -869,7 +869,7 @@ final class OPDMultiTouchKeyView: NSView {
                 if contacts[ltid] == nil && !cursorSelectionFingers.contains(ltid) && recentlyEndedDirectIDs[ltid] == nil && !ignoredUntilLift.contains(ltid) {
                     let lpt = lt.location(in: self)
                     if !(isCompactFloating && grabberRect.contains(lpt)) {
-                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began")
+                        handleContactDown(id: ltid, at: lpt, source: "directGR-live-began", liveDirect: true)
                     }
                 }
             }
@@ -898,7 +898,7 @@ final class OPDMultiTouchKeyView: NSView {
                 if contacts[tid] != nil {
                     handleContactUp(id: tid, cancelled: false)
                 }
-                handleContactDown(id: tid, at: pt, source: "directGR")
+                handleContactDown(id: tid, at: pt, source: "directGR", liveDirect: true)
             case .moved:
                 if isDraggingGrabber && contacts[tid] == nil {
                     let sp = screenPoint(forLocal: pt)
@@ -909,7 +909,7 @@ final class OPDMultiTouchKeyView: NSView {
                 }
                 // AppKit can coalesce .began into .moved during rapid 25 ms 2-thumb rollover
                 if contacts[tid] == nil && !cursorSelectionFingers.contains(tid) && recentlyEndedDirectIDs[tid] == nil {
-                    handleContactDown(id: tid, at: pt, source: "directGR-move-began")
+                    handleContactDown(id: tid, at: pt, source: "directGR-move-began", liveDirect: true)
                 }
                 handleContactMove(id: tid, to: pt)
             case .ended, .cancelled:
@@ -972,12 +972,16 @@ final class OPDMultiTouchKeyView: NSView {
 
     // MARK: - Core Contact Lifecycle
 
-    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String) {
+    private func handleContactDown(id: TouchContactID, at pt: NSPoint, source: String, liveDirect: Bool = false) {
         guard acceptsKeys else { return }
         releaseKeysAfterStall()
         if isSplitLayout && !isCompactFloating {
             let wing = OPDKeyboardLayoutBuilder.splitCardWidth(bounds.width)
-            if pt.x >= wing && pt.x < bounds.width - wing { return }
+            if pt.x >= wing && pt.x < bounds.width - wing {
+                // A later move or lift inside a wing must not recover a gap touch as a fast tap.
+                if liveDirect { ignoredUntilLift.insert(id) }
+                return
+            }
         }
         // A key pressed before the cursor has moved is typing over a slow space, not text selection.
         if cursorTrackpadActive, let owner = contacts.first(where: { $0.value.isCursorDrag })?.key {
