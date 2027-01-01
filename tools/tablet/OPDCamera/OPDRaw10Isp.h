@@ -123,12 +123,11 @@ static inline void sampleBggrPairFromGroup(const uint8_t *g0, const uint8_t *g1,
     *bB = gammaLut[clampU32((blB1 * gainBQ10) >> 10, 0u, 1023u)];
 }
 
-// Decode one 2x2 BGGR Bayer quad at output pixel (ox, oy) from RAW10 buffer (used by 90/270 path).
+// Decode one BGGR quad with a per-slice channel table. White balance uses linear values.
 static inline void sampleBggr2x2(const uint8_t *raw, uint32_t stride,
                                  uint32_t ox, uint32_t oy,
                                  uint32_t blackLevel,
-                                 uint32_t gainRQ10, uint32_t gainBQ10,
-                                 const uint8_t gammaLut[1024],
+                                 const uint8_t table[3][1024],
                                  uint8_t *outR, uint8_t *outG, uint8_t *outB,
                                  AwbAccum *awb) {
     const uint32_t rx = ox << 1;
@@ -163,9 +162,9 @@ static inline void sampleBggr2x2(const uint8_t *raw, uint32_t stride,
         awb->sumB += blB;
         awb->samples++;
     }
-    *outR = gammaLut[clampU32((blR * gainRQ10) >> 10, 0u, 1023u)];
-    *outG = gammaLut[clampU32((blG * 1094u)    >> 10, 0u, 1023u)];
-    *outB = gammaLut[clampU32((blB * gainBQ10) >> 10, 0u, 1023u)];
+    *outR = table[0][pR];
+    *outG = table[1][gAvg];
+    *outB = table[2][pB];
 }
 
 static inline void updateIspAwb(IspState *st, const AwbAccum &acc) {
@@ -317,9 +316,17 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
             }
         }
 
-        // Precompute division-free coordinate LUTs (caps safely at 2048)
+        // Map RAW10 samples to the same gamma-corrected channels for this slice.
+        uint8_t table[3][1024];
+        const uint32_t levels[3] = {gR, 1094u, gB};
+        for (uint32_t channel = 0; channel < 3; ++channel)
+            for (uint32_t val = 0; val < 1024; ++val) {
+                const uint32_t corrected = val > blackLevel ? val - blackLevel : 0u;
+                table[channel][val] = lut[clampU32((corrected * levels[channel]) >> 10, 0, 1023)];
+            }
+
+        // Every output row shares the column map. A row pair only needs its two source rows.
         uint16_t mapEx[2048];
-        uint16_t mapEy[2048];
         const uint32_t lutW = (fitW <= 2048u) ? fitW : 2048u;
         const uint32_t lutH = (fitH <= 2048u) ? fitH : 2048u;
         for (uint32_t i = 0u; i < lutW; ++i) {
@@ -328,19 +335,18 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
             if (v >= effW) v = effW - 1u;
             mapEx[i] = static_cast<uint16_t>(v);
         }
-        for (uint32_t i = 0u; i < lutH; ++i) {
-            uint32_t v = cropY0 + (i * cropH) / fitH;
-            if (v >= effH) v = effH - 1u;
-            mapEy[i] = static_cast<uint16_t>(v);
-        }
+        const auto mapRow = [cropY0, cropH, fitH, effH](uint32_t y) {
+            const uint32_t v = cropY0 + (y * cropH) / fitH;
+            return static_cast<uint16_t>(v < effH ? v : effH - 1u);
+        };
 
         const uint32_t dyStart = (yBegin > offY) ? yBegin : offY;
         const uint32_t dyStop  = (yEnd < offY + fitH) ? yEnd : (offY + fitH);
         for (uint32_t dy = dyStart; dy < dyStop; dy += 2u) {
             const uint32_t fy = dy - offY;
             if (fy + 1u >= lutH) break;
-            const uint32_t ey0 = mapEy[fy];
-            const uint32_t ey1 = mapEy[fy + 1u];
+            const uint32_t ey0 = mapRow(fy);
+            const uint32_t ey1 = mapRow(fy + 1u);
             uint8_t *yRow0 = dstY  + static_cast<size_t>(dy) * dstYStride;
             uint8_t *yRow1 = yRow0 + dstYStride;
             uint8_t *uvRow = dstUV + static_cast<size_t>(dy >> 1) * dstUVStride;
@@ -374,10 +380,10 @@ static inline bool debayerRaw10ToNv12Slice(const uint8_t *raw,
                 }
                 uint8_t rr[4], gg[4], bb[4];
                 AwbAccum *awbPtr = (sampleAwb && ((fx & 7u) == 0u)) ? &acc : nullptr;
-                sampleBggr2x2(raw, rawStride, sx[0], sy[0], blackLevel, gR, gB, lut, &rr[0], &gg[0], &bb[0], awbPtr);
-                sampleBggr2x2(raw, rawStride, sx[1], sy[1], blackLevel, gR, gB, lut, &rr[1], &gg[1], &bb[1], nullptr);
-                sampleBggr2x2(raw, rawStride, sx[2], sy[2], blackLevel, gR, gB, lut, &rr[2], &gg[2], &bb[2], nullptr);
-                sampleBggr2x2(raw, rawStride, sx[3], sy[3], blackLevel, gR, gB, lut, &rr[3], &gg[3], &bb[3], nullptr);
+                sampleBggr2x2(raw, rawStride, sx[0], sy[0], blackLevel, table, &rr[0], &gg[0], &bb[0], awbPtr);
+                sampleBggr2x2(raw, rawStride, sx[1], sy[1], blackLevel, table, &rr[1], &gg[1], &bb[1], nullptr);
+                sampleBggr2x2(raw, rawStride, sx[2], sy[2], blackLevel, table, &rr[2], &gg[2], &bb[2], nullptr);
+                sampleBggr2x2(raw, rawStride, sx[3], sy[3], blackLevel, table, &rr[3], &gg[3], &bb[3], nullptr);
 
                 yRow0[dx]     = rgbToY(yuv, rr[0], gg[0], bb[0]);
                 yRow0[dx + 1] = rgbToY(yuv, rr[1], gg[1], bb[1]);

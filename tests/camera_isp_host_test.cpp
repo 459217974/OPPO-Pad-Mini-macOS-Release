@@ -224,16 +224,60 @@ static void testGreyStaysGrey() {
     }
 }
 
+// A clockwise quarter turn followed by a horizontal mirror transposes the Bayer quads.
+// Use the native pair decoder as an independent reference for every 10-bit channel value.
+static void testMappedChannelsAndAwb() {
+    constexpr uint32_t side = 32u, stride = 80u;
+    std::vector<uint8_t> raw(2u * side * stride, 0u);
+    auto put = [&](uint32_t x, uint32_t y, uint32_t v) {
+        uint8_t *p = raw.data() + y * stride + (x / 4u) * 5u;
+        p[x % 4u] = static_cast<uint8_t>(v >> 2);
+        p[4] |= static_cast<uint8_t>((v & 3u) << (2u * (x % 4u)));
+    };
+    for (uint32_t y = 0; y < side; ++y) {
+        for (uint32_t x = 0; x < side; ++x) {
+            const uint32_t v = y * side + x;
+            put(2 * x,     2 * y,     1023u - v);
+            put(2 * x + 1, 2 * y,     v);
+            put(2 * x,     2 * y + 1, v < 1023u ? v + 1u : v);
+            put(2 * x + 1, 2 * y + 1, v ^ 341u);
+        }
+    }
+
+    IspState st = {};
+    initIspState(&st);
+    st.gainRQ10 = 773u;
+    st.gainBQ10 = 2047u;
+    std::vector<uint8_t> y(side * side), uv(side * side / 2u), ty(y.size()), tuv(uv.size());
+    AwbAccum a = {}, b = {};
+    EXPECT_TRUE(debayerRaw10ToNv12Slice(raw.data(), 2 * side, 2 * side, stride, 71u, 0u,
+                y.data(), side, uv.data(), side, side, side, 0u, side, &st, &a));
+    EXPECT_TRUE(debayerRaw10ToNv12Slice(raw.data(), 2 * side, 2 * side, stride, 71u, 90u,
+                ty.data(), side, tuv.data(), side, side, side, 0u, side, &st, &b, true));
+    for (uint32_t row = 0; row < side; ++row) {
+        for (uint32_t col = 0; col < side; ++col) {
+            EXPECT_TRUE(ty[row * side + col] == y[col * side + row]);
+            if ((row | col) % 2u == 0u) {
+                EXPECT_TRUE(tuv[row / 2 * side + col] == uv[col / 2 * side + row]);
+                EXPECT_TRUE(tuv[row / 2 * side + col + 1] == uv[col / 2 * side + row + 1]);
+            }
+        }
+    }
+    EXPECT_TRUE(a.samples == 16u && a.samples == b.samples);
+    EXPECT_TRUE(a.sumR == b.sumR && a.sumG == b.sumG && a.sumB == b.sumB);
+}
+
 int main() {
     testFlatGreyAndAwbConvergence();
     testBlackLevelFloor();
     testFourWayRotationsAndPillarbox();
     testColourIsTheSameInEveryFormat();
     testGreyStaysGrey();
+    testMappedChannelsAndAwb();
     if (gFail != 0) {
         std::fprintf(stderr, "camera_isp_host_test: %d FAILURES\n", gFail);
         return 1;
     }
-    std::printf("camera_isp_host_test: ALL 5 SUITES PASSED (RAW10->NV12 + AWB + 4-way rotation + colour + grey)\n");
+    std::printf("camera_isp_host_test: ALL 6 SUITES PASSED (RAW10->NV12 + AWB + 4-way rotation + colour + grey + transpose)\n");
     return 0;
 }
