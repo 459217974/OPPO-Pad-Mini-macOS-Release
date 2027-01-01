@@ -112,6 +112,7 @@ struct Device {
     std::deque<Frame> frames;
     std::vector<int64_t> decoded;
     unsigned maps = 0, unmaps = 0, lent = 0, opens = 0;
+    bool failStop = false, errorOnStreamoff = false;
     int failMaps = 0, failStreamoff = 0;
 } gDevice;
 static void (*gSink)(void *, const uint8_t *, uint32_t);
@@ -201,6 +202,10 @@ int iris_media_ioctl(unsigned, uint32_t, uint32_t code, void *payload, uint32_t,
         std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
         Device &d = gDevice;
         uint32_t *words = static_cast<uint32_t *>(payload);
+        if (code == IocDecoderCmd && words[0] == DecCmdStop && d.failStop) {
+            d.failStop = false;
+            return 5;
+        }
         if (code == IocEnumFramesizes) return 25;
         if (code == IocGFmt) {
             V4l2Format *f = static_cast<V4l2Format *>(payload);
@@ -220,6 +225,11 @@ int iris_media_ioctl(unsigned, uint32_t, uint32_t code, void *payload, uint32_t,
             if (words[0] == TypeOutputMplane) d.outputOn = true;
             else { d.captureOn = true; d.toldSize = false; }
         } else if (code == IocStreamoff && words[0] == TypeCaptureMplane) {
+            if (d.errorOnStreamoff) {
+                d.errorOnStreamoff = false;
+                const uint32_t error[] = {MediaEvtError, d.session};
+                gSink(nullptr, reinterpret_cast<const uint8_t *>(error), sizeof error);
+            }
             if (d.failStreamoff) { --d.failStreamoff; return 5; }
             for (Device::Slot &slot : d.capture) hold(slot, false);
             d.captureOn = false;
@@ -734,9 +744,66 @@ static void testKeep() {
     vt_host_keep = 1;
 }
 
+static void testFailedStopDeadline() {
+    // The worker asks twice, once to leave the wait and once to release the device.
+    auto *s = new Session();
+    s->lock = IOLockAlloc();
+    s->evict = s->captureStreaming = true;
+    s->decodeOrder = false;
+    s->pendingFrames = 1;
+    gDevice.failStop = true;
+    const unsigned errors = vt_host_errors;
+    IOLockLock(s->lock);
+    assert(evictNow(s) && !s->draining && !gDevice.failStop);
+    assert(s->eventHead == s->eventTail && evictNow(s));
+    assert(vt_host_errors == errors + 1 && vt_host_error_stage == 57);
+    IOLockUnlock(s->lock);
+    IOLockFree(s->lock);
+    delete s;
+}
+
+static void testRetiredDecoder() {
+    Player p("vp09", 32);
+    auto picture = [&] {
+        const auto frame = p.give(vp9(true));
+        p.settle();
+        assert(decoded(frame) && !p.of(frame).error && !p.of(frame).dropped);
+    };
+    picture();
+    enum class Close { Finish, Evict, Invalidate };
+    for (Close reason : {Close::Finish, Close::Evict, Close::Invalidate}) {
+        {
+            std::lock_guard<std::recursive_mutex> guard(gDevice.lock);
+            gDevice.errorOnStreamoff = true;
+        }
+        Session *s = p.session();
+        if (reason != Close::Evict) {
+            const uint32_t command = reason == Close::Finish ? cc("dfin") : cc("dinv");
+            assert(!p.ask(p.start(command, FlagRequest, ++p.request), command));
+        }
+        IOLockLock(s->lock);
+        if (reason == Close::Evict) {
+            s->evict = true;
+            IOLockWakeup(s->lock, &s->events, false);
+        }
+        const uint64_t deadline = mach_absolute_time() + millisecondsToAbsolute(3000);
+        while (s->workerRunning && mach_absolute_time() < deadline)
+            IOLockSleepDeadline(s->lock, &s->workerRunning, deadline, THREAD_UNINT);
+        assert(!s->workerRunning && !s->open && s->eventHead == s->eventTail);
+        IOLockUnlock(s->lock);
+        assert(!gDevice.errorOnStreamoff && !wiredPages() && gDevice.maps == gDevice.unmaps);
+        if (reason == Close::Invalidate) p.begin();
+        picture();
+    }
+    assert(gDevice.opens == 4);
+    p.end();
+}
+
 int main() {
     assert(vt_host_keep == 1);  // kern.opd2515.vt_keep is on from boot, so the other tests run as the tablet does
     testLostFrame();
     testKeep();
+    testFailedStopDeadline();
+    testRetiredDecoder();
     puts("vt_host_host_test: PASS");
 }

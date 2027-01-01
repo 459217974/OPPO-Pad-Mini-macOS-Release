@@ -385,7 +385,8 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
     } else {
         failed(41, status);
     }
-    trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes, view.base, view.size);
+    trace("lookup %u: %#x planes %u base %#llx size %#llx", id, status, view.planes,
+          static_cast<unsigned long long>(view.base), static_cast<unsigned long long>(view.size));
     IOFree(result, LockResultBytes);
     return good;
 }
@@ -591,7 +592,7 @@ struct Session {
     uint32_t replaySize = 0;
     bool replayable = false;
     uint64_t lastInputAt = 0;   // mach_absolute_time of the last dfrm queued
-    thread_t worker = nullptr;
+    thread_t worker{};
     uint32_t pendingFrames = 0;
     // The frames given and not yet handed over, by ID: at dfin's deadline each gets a Demt with an error, or VideoToolbox would
     // wait for it forever.
@@ -1081,9 +1082,11 @@ __attribute__((noinline)) void logMisfit(const Session *s, const SurfaceView &vi
     static uint32_t told;
     if (told++ < 4)
         IOLog("vt %u surf %c%c%c%c %u %llu/%llu %llu/%llu %llu %#llx !fit %ux%u %u %llu\n", s->v4l2, char(view.format >> 24), char(view.format >> 16),
-              char(view.format >> 8), char(view.format), view.planes, view.plane[0].offset, view.plane[1].offset,
-              view.plane[0].bytesPerRow, view.plane[1].bytesPerRow, view.size, view.base, s->captureWidth, s->captureHeight,
-              s->captureStride, length);
+              char(view.format >> 8), char(view.format), view.planes,
+              static_cast<unsigned long long>(view.plane[0].offset), static_cast<unsigned long long>(view.plane[1].offset),
+              static_cast<unsigned long long>(view.plane[0].bytesPerRow), static_cast<unsigned long long>(view.plane[1].bytesPerRow),
+              static_cast<unsigned long long>(view.size), static_cast<unsigned long long>(view.base),
+              s->captureWidth, s->captureHeight, s->captureStride, static_cast<unsigned long long>(length));
 }
 
 // A pool surface for CAPTURE slot `index` (its length already the device's): Dbuf, the layout checked, its pages wired and
@@ -1674,7 +1677,7 @@ __attribute__((noinline)) bool feedInput(Session *s) {
         IOFree(input.bytes, input.capacity);
         if (first)
             IOLog("vt %u keeps layers 0-%u of %u (%lld us)\n", s->v4l2, keptLayer(s),
-                  s->temporalLayers, s->minStepUs);
+                  s->temporalLayers, static_cast<long long>(s->minStepUs));
         uint8_t message[160];
         const uint64_t request = __atomic_fetch_add(&s->nextHostRequest, 1, __ATOMIC_RELAXED);
         Writer e(message, sizeof message);
@@ -1961,7 +1964,9 @@ void logEnd(Session *s, const char *why) {
     const unsigned outstanding = s->outstandingCount, pending = s->pendingFrames, waiting = s->inputHead - s->inputTail;
     const uint64_t sinceIn = s->lastInputAt ? (now - s->lastInputAt) / ms : 0, sinceOut = s->lastOutAt ? (now - s->lastOutAt) / ms : 0;
     IOLockUnlock(s->lock);
-    IOLog("vt %u %s: in %u out %u drop %u, %u left (%u pend, %u wait), in %llu out %llu ms ago\n", s->v4l2, why, s->statIn, s->statOut, s->statDropped, outstanding, pending, waiting, sinceIn, sinceOut);
+    IOLog("vt %u %s: in %u out %u drop %u, %u left (%u pend, %u wait), in %llu out %llu ms ago\n",
+          s->v4l2, why, s->statIn, s->statOut, s->statDropped, outstanding, pending, waiting,
+          static_cast<unsigned long long>(sinceIn), static_cast<unsigned long long>(sinceOut));
 }
 
 // Whether an evicted session lets its device session go now (the lock held): not while a drain started for it brings its last
@@ -1979,7 +1984,12 @@ bool evictNow(Session *s) {
             IOLockUnlock(s->lock);
             const int r = decoderCommand(s, DecCmdStop);
             IOLockLock(s->lock);
-            if (r) { failed(57, r); s->draining = false; return true; }
+            if (r) {
+                failed(57, r);
+                s->draining = false;
+                // The worker must reach the same decision when it rechecks before dropping the session.
+                s->evictDrainUntil = mach_absolute_time();
+            }
         }
     }
     return mach_absolute_time() >= s->evictDrainUntil;
@@ -3221,6 +3231,10 @@ __attribute__((noinline)) void closeDevice(Session *s) {
         if (s->direct) giveSurfacesBack(s);
         for (Mapped &m : s->capture) unmapBuffer(s, m);
         s->kept.releaseAll(vt_host_kept);
+        // STREAMOFF can report an event until unregisterSession removes the device.
+        IOLockLock(s->lock);
+        s->eventTail = s->eventHead;
+        IOLockUnlock(s->lock);
     }
     s->open = s->outputStreaming = s->captureStreaming = s->fast = s->direct = s->streamChange = false;
     s->captureCount = 0;
@@ -3732,7 +3746,7 @@ bool makeRoom(Session *self, Refusal refusal) {
             IOLockWakeup(victim->lock, &victim->events, false);
             IOLockWakeup(victim->lock, &victim->replied, false);
             IOLog("vt %u let go (%u open, last %llu ms)\n", victim->v4l2, others.open,
-                  (now - victim->lastInputAt) * EvictIdleMs / idleTicks);
+                  static_cast<unsigned long long>((now - victim->lastInputAt) * EvictIdleMs / idleTicks));
         }
         IOLockUnlock(gTableLock);
         if (!victim) return any;
@@ -3986,7 +4000,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n, bool &sync) {
                 if (!s->resync) replayInputs(s);
                 IOLockUnlock(s->lock);
             }
-            IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, frame,
+            IOLog("vt %u again at %lld (%u replayed)\n", s->v4l2, static_cast<long long>(frame),
                   sync ? 0 : s->replayCount);
         }
         // resync is off again since startSession; the new worker may have set it once more by now.
