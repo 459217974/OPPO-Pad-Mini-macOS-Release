@@ -474,6 +474,7 @@ final class OPDGlassPanelController {
             backing: .buffered,
             defer: false
         )
+        panel.acceptsMouseMovedEvents = true
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.appearance = NSAppearance(named: .darkAqua)
@@ -601,6 +602,7 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
     private var windowAdapter: OPDRotationWindowAdapter?
     private var lockKeyMonitor: Any?
     private var pointerPingMonitor: Any?
+    private var localPointerPingMonitor: Any?
     private var pointerPingGate = OPDInputPingGate()
     private var sessionActiveObserver: NSObjectProtocol?
     private let lockHandover = OPDLockHandoverController()
@@ -818,14 +820,20 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         }
         // A Bluetooth or USB pointer bypasses the touch driver, so the kernel learns about its activity from here.
         // Pointer events need no Accessibility or Input Monitoring grant.
-        pointerPingMonitor = NSEvent.addGlobalMonitorForEvents(matching: [
+        let pointerEvents: NSEvent.EventTypeMask = [
             .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged, .scrollWheel,
-        ]) { [weak self] ev in
-            let timestamp = ev.timestamp
+        ]
+        pointerPingMonitor = NSEvent.addGlobalMonitorForEvents(matching: pointerEvents) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pingPointer() }
+        }
+        // The global monitor excludes events dispatched to this process.
+        localPointerPingMonitor = NSEvent.addLocalMonitorForEvents(matching: pointerEvents) { [weak self] ev in
             MainActor.assumeIsolated {
-                guard let self, self.pointerPingGate.shouldSend(at: timestamp) else { return }
-                _ = self.store.bridge.sendUserInputPing()
+                guard let self, let window = ev.window,
+                      window === self.mainWindowController?.currentWindow || window is KeyableGlassPanel else { return }
+                self.pingPointer()
             }
+            return ev
         }
         // Backward-compatible section-open shortcuts
         dnc.addObserver(forName: Notification.Name("org.unixnu.opdtouch.SetExpanded"), object: nil, queue: .main) { [weak self] _ in
@@ -930,6 +938,12 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         OPDUnlockDaemonClient.switchToLoginWindowIfAuthDBEnabled(source: source)
     }
 
+    private func pingPointer() {
+        // Global callbacks are asynchronous and can arrive after newer local events.
+        guard pointerPingGate.shouldSend(at: CACurrentMediaTime()) else { return }
+        _ = store.bridge.sendUserInputPing()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         DistributedNotificationCenter.default().removeObserver(self)
         if let obs = sessionActiveObserver {
@@ -943,6 +957,10 @@ final class OPDTouchAppDelegate: NSObject, NSApplicationDelegate {
         if let m = pointerPingMonitor {
             NSEvent.removeMonitor(m)
             pointerPingMonitor = nil
+        }
+        if let m = localPointerPingMonitor {
+            NSEvent.removeMonitor(m)
+            localPointerPingMonitor = nil
         }
         if let item = keyboardStatusItem {
             NSStatusBar.system.removeStatusItem(item)

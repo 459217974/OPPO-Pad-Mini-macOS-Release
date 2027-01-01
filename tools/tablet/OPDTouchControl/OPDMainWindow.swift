@@ -378,6 +378,7 @@ final class OPDMainWindowController: NSObject, NSWindowDelegate, NSToolbarDelega
             backing: .buffered,
             defer: false
         )
+        win.acceptsMouseMovedEvents = true
         win.title = currentSection.title
         win.titlebarAppearsTransparent = true
         win.toolbarStyle = .unified
