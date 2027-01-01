@@ -396,7 +396,7 @@ struct OPDDisplaySensorsSettingsView: View {
 
     private func refreshScaleStatus() {
         availableScales = Set(Self.scales.filter { OPDDisplayScale.mode(for: $0) != nil })
-        guard let cur = CGDisplayCopyDisplayMode(opdResolveBuiltinDisplayID()),
+        guard let cur = OPDDisplayScale.currentMode(),
               let info = OPDDisplayScaleCore.modeSummary(width: cur.width, height: cur.height, refreshRate: cur.refreshRate) else {
             scaleStatus = ""
             return
@@ -405,24 +405,40 @@ struct OPDDisplaySensorsSettingsView: View {
     }
 
     private func applyHiDpiScale(_ factor: Double) {
-        guard let mode = OPDDisplayScale.mode(for: factor) else {
+        guard let selected = OPDDisplayScale.mode(for: factor) else {
             scaleStatus = OPDL10n.s(en: "This system has no \(factor)× display mode.", zh: "当前系统没有 \(factor)× 显示模式")
             return
         }
-        let err = OPDDisplayScale.apply(mode)
+        let err = OPDDisplayScale.apply(selected)
+        let mode = selected.mode
         scaleStatus = err == .success ? OPDL10n.s(en: "Switched to \(mode.width) × \(mode.height) pt (\(factor)×)", zh: "已切换至 \(mode.width)×\(mode.height) pt（\(factor)×）") : OPDL10n.s(en: "Switching failed err=\(err.rawValue)", zh: "切换失败 err=\(err.rawValue)")
     }
 }
 
 enum OPDDisplayScale {
-    /// The HiDPI mode of the built-in 2520 x 1680 panel for a scale, in the current orientation, at the refresh rate in use
-    /// and with the same ProMotion state. Each size has one mode per refresh rate, and a ProMotion mode.
-    static func mode(for factor: Double) -> CGDisplayMode? {
+    typealias Selection = (display: CGDirectDisplayID, mode: CGDisplayMode)
+
+    /// The legacy product 'unkn' is shared with other displays. Check the panel backing in either orientation.
+    static func currentMode(_ d: CGDirectDisplayID = opdResolveBuiltinDisplayID()) -> CGDisplayMode? {
+        guard d != kCGNullDirectDisplay, CGDisplayIsOnline(d) != 0, CGDisplayIsBuiltin(d) != 0,
+              CGDisplayVendorNumber(d) == 0x0610, let cur = CGDisplayCopyDisplayMode(d) else { return nil }
+        let product = CGDisplayModelNumber(d)
+        if product == 0x2515 { return cur }
+        guard product == 0x756e6b6e else { return nil }
+        switch (min(cur.pixelWidth, cur.pixelHeight), max(cur.pixelWidth, cur.pixelHeight)) {
+        case (1680, 2520), (1344, 2016), (1280, 1920): return cur
+        default: return nil
+        }
+    }
+
+    /// Keep the current refresh rate and ProMotion state on the same panel.
+    static func mode(for factor: Double) -> Selection? {
         let d = opdResolveBuiltinDisplayID()
-        guard let cur = CGDisplayCopyDisplayMode(d) else { return nil }
+        guard let cur = currentMode(d) else { return nil }
         let (tw, th) = OPDDisplayScaleCore.targetLogicalSize(factor: factor, landscape: cur.width > cur.height)
         let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue as Any] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return nil }
+        guard let all = CGDisplayCopyAllDisplayModes(d, opts) as? [CGDisplayMode] else { return nil }
+        let modes = all.filter { $0.pixelHeight == th * 2 }
         return OPDDisplayScaleCore.selectBestHiDpiModeIndex(
             candidates: modes.map {
                 OPDDisplayModeCandidate(width: $0.width, height: $0.height, pixelWidth: $0.pixelWidth, refreshRate: $0.refreshRate,
@@ -432,7 +448,7 @@ enum OPDDisplayScale {
             targetHeight: th,
             preferredRefreshRate: cur.refreshRate,
             preferredVRR: isVRR(d, cur)
-        ).map { modes[$0] }
+        ).map { (d, modes[$0]) }
     }
 
     private typealias IsModeVRRFn = @convention(c) (CGDirectDisplayID, Int32) -> Bool
@@ -447,11 +463,17 @@ enum OPDDisplayScale {
         isModeVRRFn?(display, mode.ioDisplayModeID) ?? false
     }
 
-    static func apply(_ mode: CGDisplayMode) -> CGError {
+    static func apply(_ selected: Selection) -> CGError {
         var cfg: CGDisplayConfigRef?
         let err = CGBeginDisplayConfiguration(&cfg)
         guard err == .success else { return err }
-        let modeErr = CGConfigureDisplayWithDisplayMode(cfg, opdResolveBuiltinDisplayID(), mode, nil)
+        guard let cfg else { return .cannotComplete }
+        let d = selected.display
+        guard d == opdResolveBuiltinDisplayID(), currentMode(d) != nil else {
+            CGCancelDisplayConfiguration(cfg)
+            return .cannotComplete
+        }
+        let modeErr = CGConfigureDisplayWithDisplayMode(cfg, d, selected.mode, nil)
         guard modeErr == .success else {
             CGCancelDisplayConfiguration(cfg)
             return modeErr
