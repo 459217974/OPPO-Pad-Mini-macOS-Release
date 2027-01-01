@@ -112,6 +112,7 @@ public struct OPDMarkAppView: View {
                 HStack(spacing: 8) {
                     Text("OPDMark")
                         .font(.system(size: 22, weight: .bold, design: .rounded))
+                        .fixedSize()
                     Text("v1.0")
                         .font(.caption.monospaced())
                         .padding(.horizontal, 6)
@@ -119,13 +120,16 @@ public struct OPDMarkAppView: View {
                         .background(Color.accentColor.opacity(0.15))
                         .cornerRadius(4)
                     if runner.systemInfo.is_opd2515 {
-                        Text("OPD2515 Native macOS")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(.green)
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.green.opacity(0.14))
-                            .cornerRadius(4)
+                        ViewThatFits(in: .horizontal) {
+                            Text("OPD2515 Native macOS")
+                            Text("OPD2515")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.green)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.green.opacity(0.14))
+                        .cornerRadius(4)
                     }
                 }
                 Text("\(runner.systemInfo.model_identifier) · \(runner.systemInfo.gpu_name) · \(runner.systemInfo.logical_cpu) CPU · \(runner.systemInfo.memory_bytes / (1024*1024*1024)) GB RAM · \(runner.systemInfo.display_max_fps) Hz")
@@ -140,6 +144,7 @@ public struct OPDMarkAppView: View {
                 Text("Stress (~5m)").tag(BenchmarkMode.stress)
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .frame(width: 240)
             .disabled(runner.isRunning)
 
